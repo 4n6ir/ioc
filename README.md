@@ -100,6 +100,41 @@ EventBridge Scheduler invokes daily at **01:00 Europe/Berlin** (CET in winter,
 CEST in summer), with no flexible window or automatic retries. Lambda also has
 asynchronous retries disabled and reserved concurrency one.
 
+## Indicator container
+
+`indicator/` contains the Python 3.15 Lambda image and its DuckDB dependency.
+The `indicator` function currently returns `Hello World!`. Its function URL is
+public and unauthenticated: anyone with the URL can invoke it. The URL is also
+stored in the SSM parameter `/ioc/indicator/function-url` in **us-east-2**.
+
+The private ECR repository and Lambda execution role are in
+`IndicatorRegistryStack`; `IndicatorStack` contains **only** the Lambda
+function; and `IndicatorUrlStack` contains the URL, its permissions, and the
+SSM parameter. The existing downloader remains in `IocStack`.
+
+For the first deployment, with the environment above activated and Docker running:
+
+```bash
+cdk deploy IndicatorRegistryStack --exclusively --profile ioc --require-approval never
+bash indicator/deploy.sh
+cdk deploy IndicatorUrlStack --exclusively --profile ioc --require-approval never
+```
+
+For daily image updates, run only `bash indicator/deploy.sh`. It builds a
+single-architecture image, pushes it to the private Ohio repository and deploys
+only `IndicatorStack` using the image digest. Do not run deployments concurrently.
+The `current` tag protects the deployed image; older untagged images expire
+seven days after their original push, usually within another 24 hours. The script
+first restores the `current` tag to the deployed image if an earlier promotion
+failed. Tagged images do not expire automatically.
+
+Read the URL with:
+
+```bash
+aws ssm get-parameter --profile ioc --region us-east-2 \
+  --name /ioc/indicator/function-url --query Parameter.Value --output text
+```
+
 ## Observed build
 
 The malware-enabled build on 2026-12-26 published **353,932,146 rows**, including
