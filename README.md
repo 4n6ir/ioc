@@ -103,14 +103,40 @@ asynchronous retries disabled and reserved concurrency one.
 ## Indicator container
 
 `indicator/` contains the Python 3.15 Lambda image and its DuckDB dependency.
-The `indicator` function currently returns `Hello World!`. Its function URL is
-public and unauthenticated: anyone with the URL can invoke it. The URL is also
-stored in the SSM parameter `/ioc/indicator/function-url` in **us-east-2**.
+The `indicator` function uses the Indicator Cognito client and requires the
+`Indicator` group. Unauthenticated visitors are redirected to Managed Login;
+an existing Dashboard SSO session may be reused while it remains valid. The
+authenticated page shows the Indicator R&D heading without
+application tiles. Sign-out revokes the Indicator session and clears the shared
+Cognito browser login. Existing sessions in other applications may remain active
+until they expire or are separately revoked, as noted on the signed-out page.
+
+The function URL is protected by `AWS_IAM`. CloudFront distribution `EEMH064LJA6JG` is permitted to
+invoke it; the distribution account ID is read from the SSM parameter
+`/account/domains` in **us-east-2**. The URL is stored in
+`/ioc/indicator/function-url` in the same region.
+
+The CloudFront distribution is managed separately and must use the function URL
+as its origin with a Lambda origin access control (OAC) set to always sign
+requests. Coordinate the URL deployment and OAC configuration; access may be
+interrupted during the transition. Direct access to the URL requires authorized,
+signed IAM requests. For `PUT` and `POST` requests through CloudFront, clients
+must send the payload's SHA-256 hash in the `x-amz-content-sha256` header.
+CloudFront must forward cookies, query strings, and the `Origin` and `Referer`
+headers, allow `POST` for sign-out, forward `x-amz-content-sha256`, and disable
+caching for all Indicator responses, including redirects and errors. The
+sign-out button uses JavaScript to send the required hash for its empty POST.
 
 The private ECR repository and Lambda execution role are in
 `IndicatorRegistryStack`; `IndicatorStack` contains **only** the Lambda
 function; and `IndicatorUrlStack` contains the URL, its permissions, and the
-SSM parameter. The existing downloader remains in `IocStack`.
+SSM parameter. The function has 512 MB of memory and a 30-second timeout. The
+execution role reads the shared Cognito parameters and credentials in
+`us-east-1`, with `us-west-2` as a fallback; `/account/cognito` in `us-east-2`
+identifies their owner. The Cognito RAM shares and the secret and KMS resource
+policies must allow the Indicator account and execution role. The shared
+credentials secret contains all app-client credentials, not just Indicator's.
+The existing downloader remains in `IocStack`.
 
 For the first deployment, with the environment above activated and Docker running:
 
@@ -119,6 +145,10 @@ cdk deploy IndicatorRegistryStack --exclusively --profile ioc --require-approval
 bash indicator/deploy.sh
 cdk deploy IndicatorUrlStack --exclusively --profile ioc --require-approval never
 ```
+
+For an existing deployment, update `IndicatorRegistryStack` before deploying
+the image so its execution role has the Cognito permissions. Coordinate the
+`IndicatorUrlStack` update with the separate CloudFront configuration.
 
 For daily image updates, run only `bash indicator/deploy.sh`. It builds a
 single-architecture image, pushes it to the private Ohio repository and deploys

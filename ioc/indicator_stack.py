@@ -47,6 +47,38 @@ class IndicatorRegistryStack(Stack):
                 ),
             ],
         )
+        cognito_account = ssm.StringParameter.value_for_string_parameter(self, "/account/cognito")
+        for region in ("us-east-1", "us-west-2"):
+            role.add_to_policy(iam.PolicyStatement(
+                actions=["ssm:GetParameter"],
+                resources=[
+                    self.format_arn(
+                        service="ssm", region=region, account=cognito_account,
+                        resource="parameter", resource_name=f"cognito/{name}",
+                    )
+                    for name in ("issuer", "secret")
+                ],
+            ))
+            secret_arn = self.format_arn(
+                service="secretsmanager", region=region, account=cognito_account,
+                resource="secret", resource_name="credentials-*",
+                arn_format=ArnFormat.COLON_RESOURCE_NAME,
+            )
+            role.add_to_policy(iam.PolicyStatement(
+                actions=["secretsmanager:GetSecretValue"], resources=[secret_arn],
+            ))
+            role.add_to_policy(iam.PolicyStatement(
+                actions=["kms:Decrypt"],
+                resources=[self.format_arn(
+                    service="kms", region=region, account=cognito_account,
+                    resource="key", resource_name="*",
+                )],
+                conditions={
+                    "StringEquals": {"kms:ViaService": f"secretsmanager.{region}.amazonaws.com"},
+                    "ArnLike": {"kms:EncryptionContext:SecretARN": secret_arn},
+                },
+            ))
+        role.add_to_policy(iam.PolicyStatement(actions=["ssm:DescribeParameters"], resources=["*"]))
         self.role_arn = role.role_arn
         CfnOutput(self, "RepositoryUri", value=repository.repository_uri)
 
@@ -60,6 +92,7 @@ class IndicatorStack(Stack):
             description="Indicator ECR image URI including its sha256 digest",
             allowed_pattern=r".+\.dkr\.ecr\.us-east-2\.amazonaws\.com/indicator@sha256:[a-f0-9]{64}",
         )
+        cognito_account = ssm.StringParameter.value_for_string_parameter(self, "/account/cognito")
         function = lambda_.CfnFunction(
             self, "Function",
             function_name="indicator",
@@ -67,6 +100,11 @@ class IndicatorStack(Stack):
             code=lambda_.CfnFunction.CodeProperty(image_uri=image_uri.value_as_string),
             role=role_arn,
             architectures=["x86_64"],
+            memory_size=512,
+            timeout=30,
+            environment=lambda_.CfnFunction.EnvironmentProperty(
+                variables={"COGNITO_ACCOUNT": cognito_account},
+            ),
         )
         self.function_arn = function.attr_arn
 
@@ -75,21 +113,29 @@ class IndicatorUrlStack(Stack):
     def __init__(self, scope: Construct, construct_id: str, *, function_arn: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
+        domains_account = ssm.StringParameter.value_for_string_parameter(self, "/account/domains")
+        distribution_arn = self.format_arn(
+            service="cloudfront", region="", account=domains_account,
+            resource="distribution", resource_name="EEMH064LJA6JG",
+            arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+        )
         url = lambda_.CfnUrl(
-            self, "Url", target_function_arn=function_arn, auth_type="NONE",
+            self, "Url", target_function_arn=function_arn, auth_type="AWS_IAM",
         )
         lambda_.CfnPermission(
-            self, "AllowPublicUrl",
+            self, "AllowCloudFrontUrl",
             action="lambda:InvokeFunctionUrl",
             function_name=function_arn,
-            principal="*",
-            function_url_auth_type="NONE",
+            principal="cloudfront.amazonaws.com",
+            source_arn=distribution_arn,
+            function_url_auth_type="AWS_IAM",
         )
         lambda_.CfnPermission(
-            self, "AllowPublicInvoke",
+            self, "AllowCloudFrontInvoke",
             action="lambda:InvokeFunction",
             function_name=function_arn,
-            principal="*",
+            principal="cloudfront.amazonaws.com",
+            source_arn=distribution_arn,
             invoked_via_function_url=True,
         )
         ssm.StringParameter(
