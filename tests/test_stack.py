@@ -22,13 +22,24 @@ def test_download_resources():
     })
     template.has_resource_properties("AWS::SecretsManager::Secret", {"SecretString": "{}"})
     parameters = template.to_json()["Parameters"]
+    assert parameters["ScheduleState"]["Default"] == "ENABLED"
     assert not any(value.get("Default") == "/account/osint" for value in parameters.values())
     policies = template.find_resources("AWS::IAM::Policy")
-    assert not any(
-        "dynamodb:" in str(statement.get("Action"))
+    statements = [
+        statement
         for policy in policies.values()
         for statement in policy["Properties"]["PolicyDocument"]["Statement"]
+    ]
+    assert not any(
+        "dynamodb:" in str(statement.get("Action"))
+        for statement in statements
     )
+    for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware"):
+        assert any(
+            "s3:PutObject" in statement.get("Action", [])
+            and f"/{feed}.duckdb" in str(statement.get("Resource"))
+            for statement in statements
+        )
     template.has_resource_properties("AWS::S3::Bucket", {
         "LifecycleConfiguration": {
             "Rules": [{"Prefix": "downloads/", "ExpirationInDays": 7, "Status": "Enabled"}],

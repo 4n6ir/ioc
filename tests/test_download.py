@@ -14,22 +14,24 @@ download = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(download)
 
 
-def test_build_malware_flags_and_batched(tmp_path):
+def test_build_full_feed_in_batches(tmp_path):
     archive = tmp_path / "domains.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as source:
         source.writestr("nested/domains.txt",
                         "EXAMPLE.com\r\nexample.com\nexample.co.uk\nsub.example.com\nbad\n")
         source.writestr("second.txt", "z.org\nhttps://bad.com\nexample.not-a-tld\n")
     output = tmp_path / "dns.duckdb"
-    malware = tmp_path / "malware.txt"
-    malware.write_text(" EXAMPLE.COM \nexample.com\nexample.co.uk\nmalware-only.com\ninvalid\n")
-    result = download.build_database(str(archive), str(malware), str(output), None, batch_bytes=8)
+    result = download.build_database(str(archive), str(output), None, batch_bytes=8)
     with duckdb.connect(str(output), read_only=True) as connection:
         assert connection.execute("SHOW TABLES").fetchall() == [("dns",)]
-        assert [row[0] for row in connection.execute("DESCRIBE dns").fetchall()] == ["sld", "tld", "malware"]
+        tags = connection.execute(
+            "SELECT tags FROM duckdb_databases() WHERE database_name = current_database()"
+        ).fetchone()[0]
+        assert tags["storage_version"] == "v1.4.0+"
+        assert [row[0] for row in connection.execute("DESCRIBE dns").fetchall()] == ["sld", "tld"]
         assert connection.execute("SELECT * FROM dns ORDER BY sld, tld").fetchall() == [
-            ("example", "com", 1), ("example", "com", 1), ("example", "not-a-tld", 0),
-            ("example.co", "uk", 1), ("sub.example", "com", 0), ("z", "org", 0),
+            ("example", "com"), ("example", "com"), ("example", "not-a-tld"),
+            ("example.co", "uk"), ("sub.example", "com"), ("z", "org"),
         ]
         assert connection.execute("SELECT sld, tld FROM dns ORDER BY rowid").fetchall() == [
             ("example", "com"), ("example", "com"), ("example.co", "uk"),
@@ -38,9 +40,6 @@ def test_build_malware_flags_and_batched(tmp_path):
     assert result["rows"] == 6
     assert result["input_rows"] == 8
     assert result["rejected_rows"] == 2
-    assert result["malware_rows"] == 3
-    assert result["malware_matches"] == 3
-    assert result["malware_rejected_rows"] == 1
     assert not (tmp_path / "nested").exists()
     assert not archive.exists()
     assert not (tmp_path / "stage.duckdb").exists()
@@ -51,10 +50,8 @@ def test_empty_or_invalid_feed_fails(tmp_path, content):
     archive = tmp_path / "domains.zip"
     with zipfile.ZipFile(archive, "w") as source:
         source.writestr("domains.txt", content)
-    malware = tmp_path / "malware.txt"
-    malware.write_text("example.com\n")
     with pytest.raises(ValueError, match="No valid domains"):
-        download.build_database(str(archive), str(malware), str(tmp_path / "dns.duckdb"), None)
+        download.build_database(str(archive), str(tmp_path / "dns.duckdb"), None)
 
 
 def test_http_error_does_not_expose_key(tmp_path, monkeypatch):
@@ -66,6 +63,24 @@ def test_http_error_does_not_expose_key(tmp_path, monkeypatch):
         download.download_feed(str(tmp_path / "domains.zip"), "private-key", None, "full")
     assert "private-key" not in str(caught.value)
     assert caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize("feed", ["full", "quarterlyupdate", "quarterlyremove", "malware"])
+def test_download_requests_feed_zip(tmp_path, monkeypatch, feed):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("domains.txt", "example.com\n")
+    response = io.BytesIO(data.getvalue())
+    response.headers = {"Content-Length": str(len(data.getvalue()))}
+    request = Mock(return_value=response)
+    monkeypatch.setattr(download.urllib.request, "urlopen", request)
+
+    path = tmp_path / "domains.zip"
+    assert download.download_feed(str(path), "test-key", None, feed) == len(data.getvalue())
+    assert request.call_args.args[0].full_url == (
+        f"https://domains-monitor.com/api/v1/test-key/get/{feed}/list/zip/"
+    )
+    assert zipfile.is_zipfile(path)
 
 
 def test_truncated_download_fails(tmp_path, monkeypatch):
@@ -86,8 +101,8 @@ def test_deadline_prevents_download(tmp_path, monkeypatch):
     request.assert_not_called()
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_handler_publishes_only_completed_database(monkeypatch, valid):
+@pytest.mark.parametrize("failure", [None, "build", "upload"])
+def test_handler_publishes_only_completed_databases(monkeypatch, failure, caplog):
     monkeypatch.setenv("SECRET", "test-secret")
     monkeypatch.setenv("BUCKET", "test-bucket")
     secrets = Mock()
@@ -99,40 +114,67 @@ def test_handler_publishes_only_completed_database(monkeypatch, valid):
     monkeypatch.setattr(download.boto3, "client",
                         lambda service: secrets if service == "secretsmanager" else s3)
 
-    def archive(path, key, context, kind):
+    def archive(path, key, context, feed):
         assert key == "test-key"
-        if kind == "malware":
-            Path(path).write_text("example.com\n")
-            return 12
         with zipfile.ZipFile(path, "w") as source:
-            source.writestr("domains.txt", "example.com\n" if valid else "invalid\n")
+            source.writestr("domains.txt", "invalid\n" if failure == "build" and feed == "quarterlyupdate"
+                            else f"{feed}.com\n")
         return 100
+
+    published = {"quarterlyupdate.duckdb": "previous complete database"}
 
     def upload(path, bucket, key, Config):
         if key.startswith("downloads/"):
-            if key.endswith(".zip"):
-                assert zipfile.is_zipfile(path)
-            else:
-                assert Path(path).read_text() == "example.com\n"
+            assert key.endswith(".zip")
+            assert zipfile.is_zipfile(path)
             return
-        assert (bucket, key) == ("test-bucket", "dns.duckdb")
+        assert bucket == "test-bucket"
         with duckdb.connect(path, read_only=True) as connection:
-            assert connection.execute("SELECT * FROM dns").fetchall() == [("example", "com", 1)]
+            assert connection.execute("SELECT * FROM dns").fetchall() == [(key.removesuffix(".duckdb"), "com")]
+        if failure == "upload" and key == "quarterlyupdate.duckdb":
+            raise OSError("upload failed")
+        published[key] = "new complete database"
 
-    monkeypatch.setattr(download, "download_feed", archive)
+    internet = Mock(side_effect=archive)
+    monkeypatch.setattr(download, "download_feed", internet)
     s3.upload_file.side_effect = upload
-    if valid:
+    if failure is None:
         result = download.handler({}, None)
-        assert result["rows"] == 1
-        assert result["database_bytes"] > 0
-        assert result["download_bytes"] == 100
-        assert s3.upload_file.call_count == 3
-        assert result["cache_hit"] is False
+        assert list(result) == ["full", "quarterlyupdate", "quarterlyremove", "malware"]
+        for stats in result.values():
+            assert stats["rows"] == 1
+            assert stats["database_bytes"] > 0
+            assert stats["download_bytes"] == 100
+            assert stats["cache_hit"] is False
+        assert all(value == "new complete database" for value in published.values())
     else:
-        with pytest.raises(ValueError, match="No valid domains"):
+        with pytest.raises(RuntimeError, match="Failed feeds: quarterlyupdate"):
             download.handler({}, None)
-        assert s3.upload_file.call_count == 2
-        assert all(call.args[2].startswith("downloads/") for call in s3.upload_file.call_args_list)
+        assert published["quarterlyupdate.duckdb"] == "previous complete database"
+        assert ("No valid domains" if failure == "build" else "upload failed") in caplog.text
+    assert [call.args[3] for call in internet.call_args_list] == [
+        "full", "quarterlyupdate", "quarterlyremove", "malware",
+    ]
+    assert set(published) == {
+        "full.duckdb", "quarterlyupdate.duckdb", "quarterlyremove.duckdb", "malware.duckdb",
+    }
+    assert s3.upload_file.call_count == 8 - (failure == "build")
+
+
+def test_handler_reports_all_failures_after_trying_every_feed(monkeypatch):
+    attempted = []
+
+    def process(s3, feed, context):
+        attempted.append(feed)
+        if feed in ("full", "quarterlyremove"):
+            raise ValueError(f"{feed} failed")
+        return {"rows": 1}
+
+    monkeypatch.setattr(download.boto3, "client", Mock())
+    monkeypatch.setattr(download, "process_feed", process)
+    with pytest.raises(RuntimeError, match="Failed feeds: full, quarterlyremove"):
+        download.handler({}, None)
+    assert attempted == ["full", "quarterlyupdate", "quarterlyremove", "malware"]
 
 
 def test_preserves_source_order_across_batches(tmp_path):
@@ -141,16 +183,15 @@ def test_preserves_source_order_across_batches(tmp_path):
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as source:
         source.writestr("domains.txt", "\n".join(reversed(domains)))
     output = tmp_path / "dns.duckdb"
-    malware = tmp_path / "malware.txt"
-    malware.write_text("name000.com\nname001.org\n")
-    result = download.build_database(str(archive), str(malware), str(output), None, batch_bytes=4096)
+    result = download.build_database(str(archive), str(output), None, batch_bytes=4096)
     expected = [tuple(domain.rsplit(".", 1)) for domain in reversed(domains)]
     with duckdb.connect(str(output), read_only=True) as connection:
         assert connection.execute("SELECT sld, tld FROM dns ORDER BY rowid").fetchall() == expected
     assert result["rows"] == len(expected)
 
 
-def test_archive_reused_same_day_and_downloaded_next_day(tmp_path, monkeypatch):
+@pytest.mark.parametrize("feed", ["full", "quarterlyupdate", "quarterlyremove", "malware"])
+def test_archive_reused_same_day_and_downloaded_next_day(tmp_path, monkeypatch, feed):
     monkeypatch.setenv("BUCKET", "test-bucket")
     monkeypatch.setenv("SECRET", "test-secret")
     clock = Mock()
@@ -163,7 +204,7 @@ def test_archive_reused_same_day_and_downloaded_next_day(tmp_path, monkeypatch):
     with zipfile.ZipFile(data, "w") as archive:
         archive.writestr("domains.txt", "example.com\n")
     zip_bytes = data.getvalue()
-    internet = Mock(side_effect=lambda path, key, context, kind: (
+    internet = Mock(side_effect=lambda path, key, context, feed: (
         Path(path).write_bytes(zip_bytes) and len(zip_bytes)))
     monkeypatch.setattr(download, "download_feed", internet)
     objects = {}
@@ -180,10 +221,13 @@ def test_archive_reused_same_day_and_downloaded_next_day(tmp_path, monkeypatch):
     s3.upload_file.side_effect = lambda path, bucket, key, Config: objects.update({key: Path(path).read_bytes()})
     s3.download_file.side_effect = lambda bucket, key, path, Config: Path(path).write_bytes(objects[key])
     path = str(tmp_path / "domains.zip")
-    assert download.cached_feed(s3, path, None, "full") == (len(zip_bytes), False, "downloads/2026-12-26.zip")
+    assert download.cached_feed(s3, path, None, feed) == (
+        len(zip_bytes), False, f"downloads/2026-12-26-{feed}.zip")
     Path(path).unlink()
-    assert download.cached_feed(s3, path, None, "full") == (len(zip_bytes), True, "downloads/2026-12-26.zip")
-    assert download.cached_feed(s3, path, None, "full") == (len(zip_bytes), False, "downloads/2026-12-27.zip")
+    assert download.cached_feed(s3, path, None, feed) == (
+        len(zip_bytes), True, f"downloads/2026-12-26-{feed}.zip")
+    assert download.cached_feed(s3, path, None, feed) == (
+        len(zip_bytes), False, f"downloads/2026-12-27-{feed}.zip")
     assert internet.call_count == 2
     assert secrets.get_secret_value.call_count == 2
     s3.download_file.assert_called_once()
@@ -231,33 +275,3 @@ def test_invalid_cached_zip_does_not_trigger_internet_download(tmp_path, monkeyp
         download.cached_feed(s3, str(tmp_path / "domains.zip"), None, "full")
     internet.assert_not_called()
     s3.upload_file.assert_not_called()
-
-
-@pytest.mark.parametrize("content", ["", "invalid\n"])
-def test_invalid_malware_list_fails_instead_of_marking_everything_zero(tmp_path, content):
-    archive = tmp_path / "domains.zip"
-    with zipfile.ZipFile(archive, "w") as source:
-        source.writestr("domains.txt", "example.com\n")
-    malware = tmp_path / "malware.txt"
-    malware.write_text(content)
-    with pytest.raises(ValueError, match="No valid malware"):
-        download.build_database(str(archive), str(malware), str(tmp_path / "dns.duckdb"), None)
-
-
-def test_cached_malware_is_reused_without_secret_or_internet(tmp_path, monkeypatch):
-    monkeypatch.setenv("BUCKET", "test-bucket")
-    clock = Mock()
-    clock.now.return_value = datetime(2026, 12, 26)
-    monkeypatch.setattr(download, "datetime", clock)
-    s3 = Mock()
-    s3.head_object.return_value = {"ContentLength": 12}
-    s3.download_file.side_effect = lambda bucket, key, path, Config: Path(path).write_text("example.com\n")
-    internet = Mock()
-    secrets = Mock()
-    monkeypatch.setattr(download, "download_feed", internet)
-    monkeypatch.setattr(download.boto3, "client", secrets)
-    assert download.cached_feed(s3, str(tmp_path / "malware.txt"), None, "malware") == (
-        12, True, "downloads/2026-12-26-malware.txt",
-    )
-    internet.assert_not_called()
-    secrets.assert_not_called()

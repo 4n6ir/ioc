@@ -64,16 +64,17 @@ class IocStack(Stack):
                 "BUCKET": bucket.bucket_name, "SECRET": secret.secret_arn,
             },
         )
-        bucket.grant_put(downloader, "dns.duckdb")
+        for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware"):
+            bucket.grant_put(downloader, f"{feed}.duckdb")
         bucket.grant_put(downloader, "downloads/*")
         bucket.grant_read(downloader, "downloads/*")
         secret.grant_read(downloader)
         state = CfnParameter(
             self, "ScheduleState",
             type="String",
-            default="DISABLED",
+            default="ENABLED",
             allowed_values=["ENABLED", "DISABLED"],
-            description="Enable after manually setting the API key in the ioc secret",
+            description="Disable until the API key is set in the ioc secret",
         )
         role = iam.Role(
             self, "SchedulerRole",
@@ -83,6 +84,7 @@ class IocStack(Stack):
         scheduler.CfnSchedule(
             self, "Schedule",
             name="ioc-download",
+            description="Downloads the four Domains Monitor feeds daily",
             schedule_expression="cron(0 1 * * ? *)",
             schedule_expression_timezone="Europe/Berlin",
             flexible_time_window=scheduler.CfnSchedule.FlexibleTimeWindowProperty(mode="OFF"),
@@ -98,6 +100,9 @@ class IocStack(Stack):
             ),
         )
         CfnOutput(self, "DatabaseBucket", value=bucket.bucket_name)
-        CfnOutput(self, "DatabaseUri", value=f"s3://{bucket.bucket_name}/dns.duckdb")
+        CfnOutput(self, "DatabaseUri", value=f"s3://{bucket.bucket_name}/full.duckdb")
+        CfnOutput(self, "QuarterlyUpdateDatabaseUri", value=f"s3://{bucket.bucket_name}/quarterlyupdate.duckdb")
+        CfnOutput(self, "QuarterlyRemoveDatabaseUri", value=f"s3://{bucket.bucket_name}/quarterlyremove.duckdb")
+        CfnOutput(self, "MalwareDatabaseUri", value=f"s3://{bucket.bucket_name}/malware.duckdb")
         CfnOutput(self, "SecretArn", value=secret.secret_arn)
         CfnOutput(self, "DownloadFunction", value=downloader.function_name)
