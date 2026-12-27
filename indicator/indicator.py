@@ -34,15 +34,19 @@ LOOKALIKES = {
 }
 
 
+class InvalidDomain(ValueError):
+    pass
+
+
 def input_domain(event):
     if not isinstance(event, dict) or set(event) != {"domain"} or not isinstance(event["domain"], str):
-        raise ValueError('Provide a single "domain" string')
+        raise InvalidDomain('Provide a single "domain" string')
     domain = event["domain"].strip().lower().rstrip(".")
     labels = domain.split(".")
     if len(domain) > 253 or len(labels) != 2:
-        raise ValueError("Domain must contain exactly one dot (no subdomains allowed)")
+        raise InvalidDomain("Domain must contain exactly one dot (no subdomains allowed)")
     if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
-        raise ValueError("Invalid domain label; use ASCII or punycode")
+        raise InvalidDomain("Invalid domain label; use ASCII or punycode")
     return domain
 
 
@@ -57,7 +61,7 @@ def validate_tld(domain):
     if not isinstance(labels, list) or not labels or not all(isinstance(label, str) for label in labels):
         raise ValueError("TLD table contains no valid TLD set")
     if domain.rsplit(".", 1)[1] not in labels:
-        raise ValueError("Domain TLD is not in the TLD table")
+        raise InvalidDomain("Domain TLD is not in the TLD table")
 
 
 def permutations(sld):
@@ -289,8 +293,8 @@ def cached_database(s3, bucket, feed, cache, working_directory, context):
     return seconds, False
 
 
-def handler(event, context):
-    domain = input_domain(event)
+def run(value, context):
+    domain = input_domain({"domain": value})
     check_time(context)
     validate_tld(domain)
     s3 = boto3.client("s3")
@@ -314,14 +318,5 @@ def handler(event, context):
         payload = search(domain, str(cache), context, directory)
         payload["timings"]["copy_seconds"] = copies
         payload["timings"]["cache_hits"] = cache_hits
-        key = f"temporary/{domain}.json"
         check_time(context)
-        start = time.perf_counter()
-        s3.put_object(
-            Bucket=bucket, Key=key, Body=json.dumps(payload, indent=2).encode("utf-8"),
-            ContentType="application/json",
-        )
-        upload_seconds = time.perf_counter() - start
-        logger.info("Published s3://%s/%s in %.3f seconds", bucket, key, upload_seconds)
-        return {"bucket": bucket, "key": key, "timings": payload["timings"],
-                "upload_seconds": upload_seconds}
+        return payload

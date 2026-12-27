@@ -14,14 +14,6 @@ def test_download_resources():
         "EphemeralStorage": {"Size": 10240}, "ReservedConcurrentExecutions": 1,
         "Runtime": "python3.13", "Architectures": ["arm64"],
     })
-    template.has_resource_properties("AWS::Lambda::Function", {
-        "FunctionName": "local", "Timeout": 900, "MemorySize": 10240,
-        "EphemeralStorage": {"Size": 10240},
-        "Runtime": "python3.15", "Architectures": ["arm64"],
-    })
-    template.has_resource_properties("AWS::Lambda::LayerVersion", {
-        "CompatibleRuntimes": ["python3.15"], "CompatibleArchitectures": ["arm64"],
-    })
     template.has_resource_properties("AWS::Scheduler::Schedule", {
         "ScheduleExpression": "cron(0 1 * * ? *)",
         "ScheduleExpressionTimezone": "Europe/Berlin",
@@ -53,7 +45,6 @@ def test_download_resources():
         "LifecycleConfiguration": {
             "Rules": [
                 {"Prefix": "downloads/", "ExpirationInDays": 7, "Status": "Enabled"},
-                {"Prefix": "temporary/", "ExpirationInDays": 7, "Status": "Enabled"},
             ],
         },
         "BucketEncryption": {"ServerSideEncryptionConfiguration": [

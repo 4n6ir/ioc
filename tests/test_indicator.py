@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import re
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -12,25 +13,15 @@ from aws_cdk.assertions import Template
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from indicator import app as indicator_app
-from ioc.indicator_stack import IndicatorRegistryStack, IndicatorStack, IndicatorUrlStack
+from ioc.ioc_stack import IocStack
 
 
-def test_indicator_stacks():
+def test_indicator_resources():
     app = cdk.App(analytics_reporting=True)
     env = cdk.Environment(account="123456789012", region="us-east-2")
-    registry = IndicatorRegistryStack(app, "Registry", env=env)
-    indicator = IndicatorStack(app, "Indicator", role_arn=registry.role_arn, env=env)
-    url = IndicatorUrlStack(app, "Url", function_arn=indicator.function_arn, env=env)
-
-    registry_template = Template.from_stack(registry)
-    repo = next(iter(registry_template.find_resources("AWS::ECR::Repository").values()))
-    assert repo["Properties"]["RepositoryName"] == "indicator"
-    rules = json.loads(repo["Properties"]["LifecyclePolicy"]["LifecyclePolicyText"])["rules"]
-    assert rules[0]["selection"] == {
-        "tagStatus": "untagged", "countType": "sinceImagePushed",
-        "countUnit": "days", "countNumber": 7,
-    }
-    policies = registry_template.find_resources("AWS::IAM::Policy")
+    template = Template.from_stack(IocStack(app, "Test", env=env))
+    template.resource_count_is("AWS::ECR::Repository", 0)
+    policies = template.find_resources("AWS::IAM::Policy")
     statements = [statement for policy in policies.values()
                   for statement in policy["Properties"]["PolicyDocument"]["Statement"]]
     secret_reads = [statement for statement in statements
@@ -41,19 +32,19 @@ def test_indicator_stacks():
     assert len(decrypts) == 2
     assert all("kms:EncryptionContext:SecretARN" in statement["Condition"]["ArnLike"] for statement in decrypts)
 
-    indicator_template = Template.from_stack(indicator)
-    resources = indicator_template.to_json()["Resources"]
-    assert len(resources) == 1
-    indicator_template.has_resource_properties("AWS::Lambda::Function", {
-        "FunctionName": "indicator", "PackageType": "Image", "Architectures": ["x86_64"],
-        "Code": {"ImageUri": {"Ref": "ImageUri"}},
-        "MemorySize": 512, "Timeout": 30,
+    template.has_resource_properties("AWS::Lambda::Function", {
+        "FunctionName": "indicator", "Runtime": "python3.13", "Architectures": ["arm64"],
+        "MemorySize": 10240, "EphemeralStorage": {"Size": 10240}, "Timeout": 120,
     })
-
-    url_template = Template.from_stack(url)
-    url_template.has_resource_properties("AWS::Lambda::Url", {"AuthType": "AWS_IAM"})
-    url_template.resource_count_is("AWS::Lambda::Permission", 2)
-    parameters = url_template.to_json()["Parameters"]
+    layers = [resource["Properties"] for resource in template.find_resources("AWS::Lambda::LayerVersion").values()
+              if re.fullmatch(r"\d{4}-\d{2}-\d{2} deployment", resource["Properties"].get("Description", ""))]
+    assert {layer["Content"]["S3Key"] for layer in layers} == {"duckdb.zip", "PyJWT.zip"}
+    assert all(layer["CompatibleRuntimes"] == ["python3.13"]
+               and layer["CompatibleArchitectures"] == ["arm64"]
+               and re.fullmatch(r"\d{4}-\d{2}-\d{2} deployment", layer["Description"])
+               for layer in layers)
+    template.has_resource_properties("AWS::Lambda::Url", {"AuthType": "AWS_IAM"})
+    parameters = template.to_json()["Parameters"]
     account_parameter = next(
         name for name, value in parameters.items()
         if value.get("Default") == "/account/domains"
@@ -63,17 +54,18 @@ def test_indicator_stacks():
         "arn:", {"Ref": "AWS::Partition"},
         ":cloudfront::", {"Ref": account_parameter}, ":distribution/EEMH064LJA6JG",
     ]]}
-    url_template.has_resource_properties("AWS::Lambda::Permission", {
+    template.has_resource_properties("AWS::Lambda::Permission", {
         "Action": "lambda:InvokeFunctionUrl", "Principal": "cloudfront.amazonaws.com",
         "FunctionUrlAuthType": "AWS_IAM", "SourceArn": distribution_arn,
     })
-    url_template.has_resource_properties("AWS::Lambda::Permission", {
+    template.has_resource_properties("AWS::Lambda::Permission", {
         "Action": "lambda:InvokeFunction", "Principal": "cloudfront.amazonaws.com",
         "InvokedViaFunctionUrl": True, "SourceArn": distribution_arn,
     })
-    url_template.has_resource_properties("AWS::SSM::Parameter", {
+    url_id = next(iter(template.find_resources("AWS::Lambda::Url")))
+    template.has_resource_properties("AWS::SSM::Parameter", {
         "Name": "/ioc/indicator/function-url",
-        "Value": {"Fn::GetAtt": ["Url", "FunctionUrl"]},
+        "Value": {"Fn::GetAtt": [url_id, "FunctionUrl"]},
     })
 
 
@@ -169,6 +161,60 @@ def test_login_and_authorized_session(auth):
     assert '<script src="/logout.js" defer></script>' in result["body"]
     assert result["headers"]["cache-control"] == "no-store"
     assert all("Secure; HttpOnly; SameSite=Lax" in c for c in callback["cookies"])
+
+
+def test_search_requires_indicator_session_and_returns_json(auth):
+    searches = []
+    auth.monkeypatch.setattr(
+        indicator_app.search, "run",
+        lambda domain, context: searches.append(domain) or {"domain": domain},
+    )
+    assert indicator_app.handler(event("/dns/Lukach.io"), None)["statusCode"] == 302
+    no_group = auth.token(groups=["Dashboard"])
+    denied = indicator_app.handler(
+        event("/dns/Lukach.io", cookies=[f"__Host-id={no_group}", "__Host-access=valid"]), None,
+    )
+    assert denied["statusCode"] == 403
+    assert not searches
+
+    token = auth.token()
+    result = indicator_app.handler(
+        event("/dns/Lukach.io", cookies=[f"__Host-id={token}", "__Host-access=valid"]), None,
+    )
+    assert result["statusCode"] == 200
+    assert result["headers"]["content-type"] == "application/json"
+    assert result["headers"]["cache-control"] == "no-store"
+    assert json.loads(result["body"]) == {"domain": "Lukach.io"}
+    assert searches == ["Lukach.io"]
+
+
+def test_search_errors_are_reported_without_affecting_login(auth):
+    token = auth.token()
+    request = event("/dns/invalid", cookies=[f"__Host-id={token}", "__Host-access=valid"])
+
+    def fail(error):
+        def run(domain, context):
+            raise error
+        return run
+
+    auth.monkeypatch.setattr(indicator_app.search, "run", fail(indicator_app.search.InvalidDomain("Bad domain")))
+    invalid = indicator_app.handler(request, None)
+    assert invalid["statusCode"] == 400
+    assert json.loads(invalid["body"]) == {"error": "Bad domain"}
+    auth.monkeypatch.setattr(indicator_app.search, "run", fail(OSError("S3 unavailable")))
+    unavailable = indicator_app.handler(request, None)
+    assert unavailable["statusCode"] == 503
+    assert json.loads(unavailable["body"]) == {"error": "Search is temporarily unavailable."}
+
+
+def test_search_rejects_oversized_lambda_response(auth):
+    auth.monkeypatch.setattr(indicator_app.search, "run", lambda domain, context: {"data": "x" * (5 * 1024 * 1024)})
+    token = auth.token()
+    result = indicator_app.handler(
+        event("/dns/example.com", cookies=[f"__Host-id={token}", "__Host-access=valid"]), None,
+    )
+    assert result["statusCode"] == 413
+    assert json.loads(result["body"]) == {"error": "Search result is too large."}
 
 
 def test_indicator_page_escapes_account_and_authorizes_its_styles(auth):

@@ -1,5 +1,3 @@
-import importlib.util
-import json
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,9 +6,7 @@ from unittest.mock import Mock
 import duckdb
 import pytest
 
-spec = importlib.util.spec_from_file_location("local_search", "search/search.py")
-search = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(search)
+from indicator import indicator as search
 
 
 def databases(directory, feeds):
@@ -107,7 +103,7 @@ def test_missing_tld_table_data_fails(monkeypatch):
         search.validate_tld("test.com")
 
 
-def test_handler_normalizes_and_overwrites_json(tmp_path, monkeypatch):
+def test_search_normalizes_and_reuses_cached_databases(tmp_path, monkeypatch):
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     databases(inputs, {"full": ["lukach.io"]})
@@ -122,32 +118,28 @@ def test_handler_normalizes_and_overwrites_json(tmp_path, monkeypatch):
 
     s3.head_object.side_effect = head
     s3.download_file.side_effect = lambda bucket, key, path, Config: shutil.copyfile(inputs / key, path)
-    objects = {}
-    s3.put_object.side_effect = lambda Bucket, Key, Body, ContentType: objects.update({Key: json.loads(Body)})
     dynamodb = Mock()
     dynamodb.get_item.return_value = {"Item": {"tlds": {"SS": ["io"]}}}
     monkeypatch.setattr(search.boto3, "client", lambda service: s3 if service == "s3" else dynamodb)
 
-    first = search.handler({"domain": "Lukach.io"}, None)
-    assert not any(objects[first["key"]]["timings"]["cache_hits"].values())
-    second = search.handler({"domain": "lukach.io."}, None)
-    assert first["key"] == second["key"] == "temporary/lukach.io.json"
-    assert list(objects) == ["temporary/lukach.io.json"]
-    assert objects[first["key"]]["domain"] == "lukach.io"
-    assert set(objects[first["key"]]["timings"]["copy_seconds"]) == set(search.FEEDS)
-    assert set(objects[first["key"]]["timings"]["search_seconds"]) == {*search.FEEDS, "merge"}
-    assert s3.put_object.call_count == 2
+    first = search.run("Lukach.io", None)
+    assert not any(first["timings"]["cache_hits"].values())
+    second = search.run("lukach.io.", None)
+    assert first["domain"] == second["domain"] == "lukach.io"
+    assert set(second["timings"]["copy_seconds"]) == set(search.FEEDS)
+    assert set(second["timings"]["search_seconds"]) == {*search.FEEDS, "merge"}
+    s3.put_object.assert_not_called()
     assert s3.download_file.call_count == 4
-    assert all(objects[first["key"]]["timings"]["cache_hits"].values())
+    assert all(second["timings"]["cache_hits"].values())
 
     with duckdb.connect(str(inputs / "full.duckdb")) as connection:
         connection.execute("INSERT INTO dns VALUES ('lukach', 'com')")
-    third = search.handler({"domain": "lukach.io"}, None)
+    third = search.run("lukach.io", None)
     assert s3.download_file.call_count == 5
-    assert objects[third["key"]]["timings"]["cache_hits"] == {
+    assert third["timings"]["cache_hits"] == {
         "full": False, "quarterlyupdate": True, "quarterlyremove": True, "malware": True,
     }
-    assert objects[third["key"]]["matches"]["sld_exact"]["count"] == 2
+    assert third["matches"]["sld_exact"]["count"] == 2
 
 
 def test_changed_object_is_not_cached(tmp_path):
@@ -185,5 +177,5 @@ def test_missing_metadata_fails_without_publishing(tmp_path, monkeypatch):
     dynamodb.get_item.return_value = {"Item": {"tlds": {"SS": ["io"]}}}
     monkeypatch.setattr(search.boto3, "client", lambda service: s3 if service == "s3" else dynamodb)
     with pytest.raises(ValueError, match="Missing metadata"):
-        search.handler({"domain": "lukach.io"}, None)
+        search.run("lukach.io", None)
     s3.put_object.assert_not_called()

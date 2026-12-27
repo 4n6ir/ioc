@@ -12,9 +12,10 @@ from aws_cdk import (
     aws_s3 as s3,
     aws_scheduler as scheduler,
     aws_secretsmanager as secrets,
-    aws_ssm as ssm,
 )
 from constructs import Construct
+
+from ioc.indicator import Indicator
 
 
 class IocStack(Stack):
@@ -30,7 +31,6 @@ class IocStack(Stack):
             removal_policy=RemovalPolicy.RETAIN,
             lifecycle_rules=[
                 s3.LifecycleRule(prefix="downloads/", expiration=Duration.days(7)),
-                s3.LifecycleRule(prefix="temporary/", expiration=Duration.days(7)),
             ],
         )
         secret = secrets.Secret(
@@ -71,36 +71,7 @@ class IocStack(Stack):
         bucket.grant_put(downloader, "downloads/*")
         bucket.grant_read(downloader, "downloads/*")
         secret.grant_read(downloader)
-        search_layer = lambda_.LayerVersion(
-            self, "DuckDB315",
-            code=lambda_.Code.from_bucket(packages, "duckdb.zip"),
-            compatible_runtimes=[lambda_.Runtime.PYTHON_3_15],
-            compatible_architectures=[lambda_.Architecture.ARM_64],
-        )
-        osint_account = ssm.StringParameter.value_for_string_parameter(self, "/account/osint")
-        tld_table_arn = self.format_arn(
-            service="dynamodb", account=osint_account, resource="table", resource_name="tld",
-        )
-        search = lambda_.Function(
-            self, "Local",
-            function_name="local",
-            runtime=lambda_.Runtime.PYTHON_3_15,
-            architecture=lambda_.Architecture.ARM_64,
-            code=lambda_.Code.from_asset("search", exclude=["__pycache__", "*.pyc"]),
-            handler="search.handler",
-            layers=[search_layer],
-            timeout=Duration.minutes(15),
-            memory_size=10240,
-            ephemeral_storage_size=Size.gibibytes(10),
-            log_retention=logs.RetentionDays.ONE_WEEK,
-            environment={"BUCKET": bucket.bucket_name, "TLD_TABLE": tld_table_arn},
-        )
-        for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware"):
-            bucket.grant_read(search, f"{feed}.duckdb")
-        bucket.grant_put(search, "temporary/*")
-        search.add_to_role_policy(iam.PolicyStatement(
-            actions=["dynamodb:GetItem"], resources=[tld_table_arn],
-        ))
+        Indicator(self, "Indicator", bucket=bucket, packages=packages)
         state = CfnParameter(
             self, "ScheduleState",
             type="String",
@@ -138,4 +109,3 @@ class IocStack(Stack):
         CfnOutput(self, "MalwareDatabaseUri", value=f"s3://{bucket.bucket_name}/malware.duckdb")
         CfnOutput(self, "SecretArn", value=secret.secret_arn)
         CfnOutput(self, "DownloadFunction", value=downloader.function_name)
-        CfnOutput(self, "LocalFunction", value=search.function_name)

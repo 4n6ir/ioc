@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, unquote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import boto3
@@ -19,6 +19,11 @@ import jwt
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.fernet import Fernet, InvalidToken as InvalidCookie
+
+if __package__:
+    from . import indicator as search
+else:
+    import indicator as search
 
 
 LOG = logging.getLogger(__name__)
@@ -354,7 +359,7 @@ def refresh_session(cookies, settings):
     return claims, session_cookies(tokens, settings, refresh["expires"]), tokens["access_token"]
 
 
-def handle(event):
+def handle(event, context):
     method = event.get("requestContext", {}).get("http", {}).get("method")
     path = event.get("rawPath", "")
     if method not in ("GET", "POST") or (method == "POST" and path != "/logout"):
@@ -434,6 +439,20 @@ def handle(event):
         return start_login(settings)
     if not authorized(claims):
         return response(403, "Your account does not have Indicator access.", cookies=clear_cookies())
+    if path.startswith("/dns/") and method == "GET":
+        try:
+            payload = search.run(unquote(path[len("/dns/"):]), context)
+        except search.InvalidDomain as error:
+            result = response(400, json.dumps({"error": str(error)}), cookies=updated)
+        except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError, search.duckdb.Error):
+            LOG.exception("Indicator search failed")
+            result = response(503, json.dumps({"error": "Search is temporarily unavailable."}), cookies=updated)
+        else:
+            result = response(200, json.dumps(payload), cookies=updated)
+            if len(json.dumps(result).encode("utf-8")) > 5 * 1024 * 1024:
+                result = response(413, json.dumps({"error": "Search result is too large."}), cookies=updated)
+        result["headers"]["content-type"] = "application/json"
+        return result
     if path != "/":
         return response(404, "Not found", cookies=updated)
     return response(200, indicator_page(claims), cookies=updated)
@@ -441,7 +460,7 @@ def handle(event):
 
 def handler(event, context):
     try:
-        return handle(event)
+        return handle(event, context)
     except InvalidRequest:
         return response(400, "Invalid request")
     except (AuthServiceError, BotoCoreError, ClientError, jwt.PyJWTError, URLError, TimeoutError, ValueError) as error:
