@@ -1,10 +1,13 @@
 # ioc
 
-One ARM64 Python 3.13 Lambda in **us-east-2** downloads four Domains Monitor ZIP
+An ARM64 Python 3.13 Lambda in **us-east-2** downloads four Domains Monitor ZIP
 feeds and publishes a separate DuckDB file for each in `s3://ioc-<account>-use2/`:
 `full.duckdb`, `quarterlyupdate.duckdb`, `quarterlyremove.duckdb`, and
 `malware.duckdb`. Each file has one table, `dns`, with `sld VARCHAR` and
-`tld VARCHAR`. Every valid feed row is retained.
+`tld VARCHAR`. Every valid feed row is retained. Each file also has one
+`metadata` row containing `feed`, `source`, `last_updated`, `source_count`,
+and `row_count`. `last_updated` is the UTC database build time, not the
+upstream feed or domain registration time. The sole source is Domains Monitor.
 Databases use the DuckDB v1.4.0 storage format and can be read by DuckDB
 1.4 and newer, including DuckDB 2.x.
 
@@ -54,6 +57,56 @@ SELECT 1 FROM dns WHERE sld = ? AND tld = ? LIMIT 1;
 
 A returned row means the domain is present in that file's feed; no row means it
 is absent from that feed.
+
+## Local search
+
+The ARM64 Python 3.15 Lambda `local` reads all four databases from S3 into
+its 10 GB `/tmp` storage on a cold invocation. Warm invocations reuse a
+database only when its S3 ETag, last-modified time, and size still match;
+changed files are downloaded again. It has 10 GB memory and a
+15-minute timeout. Its DuckDB layer uses the existing
+`s3://packages-use2-lukach-io/duckdb.zip` package. All four databases must have
+the metadata table above; rebuild older files with `ioc-download` first.
+Each database is published independently, so a search concurrent with a build
+can see a mixture of feed build times.
+
+Invoke it directly, for example:
+
+```bash
+aws lambda invoke --profile ioc --region us-east-2 \
+  --function-name local --cli-binary-format raw-in-base64-out \
+  --payload '{"domain":"Lukach.io"}' --cli-read-timeout 900 local-result.json
+```
+
+Check `FunctionError` and the response. The response identifies the S3 object;
+the complete search result is stored as `temporary/lukach.io.json` in the
+database bucket. Domains are normalized to lowercase, so repeating the search
+overwrites that object. The `temporary/` lifecycle rule expires objects after
+seven days; S3 may remove them later. Concurrent searches for the same domain
+can overwrite one another.
+
+The result follows the matching categories and permutation strategies in the
+[reference DNS search](https://github.com/johnlukach/osint/blob/main/code/dns.py).
+The input must have exactly two ASCII or punycode labels, and its final label
+must be in the `tld` DynamoDB table in the `/account/osint` account in
+`us-east-2`. Each invocation reads the current TLD set. The OSINT account's
+table resource policy must allow this account to read it.
+Results from all feeds are deduplicated by domain. A domain found only in an
+update, remove, or malware feed is included. Each match has `new`, `expired`,
+and `malware` booleans for exact membership in those respective feeds.
+Attribution identifies Domains Monitor as the feed provider, not an independent
+threat-intelligence attribution. Each category or permutation with more than
+42 matches reports its count but omits its match list, except `sld_exact`,
+which is not capped. The full feed's build time is the top-level
+`last_updated`; `feeds` contains the separate metadata for every database.
+
+The JSON records per-feed `copy_seconds`, `cache_hits`, and `search_seconds`,
+plus a `merge` time. A cache hit reports zero copy seconds. The invocation
+response also reports the JSON upload time. CloudWatch
+logs at `/aws/lambda/local` record copy sizes and timings and search timings;
+logs are retained for seven days. Lambda may discard its cache at any time.
+Broad searches can require substantial CPU, temporary storage, and time; the
+function fails rather than publishing an incomplete result.
 
 ## Deploy
 

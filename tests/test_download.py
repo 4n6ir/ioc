@@ -21,9 +21,14 @@ def test_build_full_feed_in_batches(tmp_path):
                         "EXAMPLE.com\r\nexample.com\nexample.co.uk\nsub.example.com\nbad\n")
         source.writestr("second.txt", "z.org\nhttps://bad.com\nexample.not-a-tld\n")
     output = tmp_path / "dns.duckdb"
-    result = download.build_database(str(archive), str(output), None, batch_bytes=8)
+    result = download.build_database(str(archive), str(output), None, "full", batch_bytes=8)
     with duckdb.connect(str(output), read_only=True) as connection:
-        assert connection.execute("SHOW TABLES").fetchall() == [("dns",)]
+        assert connection.execute("SHOW TABLES").fetchall() == [("dns",), ("metadata",)]
+        feed, source, updated, sources, rows = connection.execute(
+            "SELECT feed, source, last_updated, source_count, row_count FROM metadata"
+        ).fetchone()
+        assert (feed, source, sources, rows) == ("full", "Domains Monitor", 1, 6)
+        assert datetime.fromisoformat(updated).utcoffset().total_seconds() == 0
         tags = connection.execute(
             "SELECT tags FROM duckdb_databases() WHERE database_name = current_database()"
         ).fetchone()[0]
@@ -51,7 +56,7 @@ def test_empty_or_invalid_feed_fails(tmp_path, content):
     with zipfile.ZipFile(archive, "w") as source:
         source.writestr("domains.txt", content)
     with pytest.raises(ValueError, match="No valid domains"):
-        download.build_database(str(archive), str(tmp_path / "dns.duckdb"), None)
+        download.build_database(str(archive), str(tmp_path / "dns.duckdb"), None, "full")
 
 
 def test_http_error_does_not_expose_key(tmp_path, monkeypatch):
@@ -183,7 +188,7 @@ def test_preserves_source_order_across_batches(tmp_path):
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as source:
         source.writestr("domains.txt", "\n".join(reversed(domains)))
     output = tmp_path / "dns.duckdb"
-    result = download.build_database(str(archive), str(output), None, batch_bytes=4096)
+    result = download.build_database(str(archive), str(output), None, "full", batch_bytes=4096)
     expected = [tuple(domain.rsplit(".", 1)) for domain in reversed(domains)]
     with duckdb.connect(str(output), read_only=True) as connection:
         assert connection.execute("SELECT sld, tld FROM dns ORDER BY rowid").fetchall() == expected

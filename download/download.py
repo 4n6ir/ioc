@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import boto3
@@ -102,7 +102,7 @@ def cached_feed(s3, path, context, feed):
     return size, False, archive_key
 
 
-def build_database(archive_path, output_path, context, batch_bytes=BATCH_BYTES):
+def build_database(archive_path, output_path, context, feed, batch_bytes=BATCH_BYTES):
     directory = os.path.dirname(output_path)
     batch_path = os.path.join(directory, "batch.txt")
     connection = duckdb.connect(output_path, config={"storage_compatibility_version": "v1.4.0"})
@@ -175,6 +175,11 @@ def build_database(archive_path, output_path, context, batch_bytes=BATCH_BYTES):
         rows = connection.execute("SELECT count(*) FROM dns").fetchone()[0]
         if not rows:
             raise ValueError("No valid domains found; previous S3 database is unchanged")
+        connection.execute("""
+            CREATE TABLE metadata AS
+            SELECT ? AS feed, ? AS source, ? AS last_updated,
+                   1 AS source_count, ? AS row_count
+        """, [feed, "Domains Monitor", datetime.now(timezone.utc).isoformat(), rows])
         connection.execute("CHECKPOINT")
     finally:
         if deadline is not None:
@@ -194,7 +199,7 @@ def process_feed(s3, feed, context):
         downloaded = time.monotonic()
         logger.info("%s ZIP ready: %s bytes, cache hit %s, %.1f seconds",
                     feed, download_bytes, cache_hit, downloaded - start)
-        result = build_database(archive_path, output_path, context)
+        result = build_database(archive_path, output_path, context, feed)
         built = time.monotonic()
         size = os.path.getsize(output_path)
         logger.info("Built %s database: %s, %s bytes, %.1f seconds", feed, result, size, built - downloaded)
