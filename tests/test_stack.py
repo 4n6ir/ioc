@@ -1,3 +1,5 @@
+import re
+
 import aws_cdk as cdk
 from aws_cdk.assertions import Template
 
@@ -12,7 +14,7 @@ def test_download_resources():
     template.has_resource_properties("AWS::Lambda::Function", {
         "FunctionName": "ioc-download", "Timeout": 900, "MemorySize": 10240,
         "EphemeralStorage": {"Size": 10240}, "ReservedConcurrentExecutions": 1,
-        "Runtime": "python3.13", "Architectures": ["arm64"],
+        "Runtime": "python3.15", "Architectures": ["arm64"],
     })
     template.has_resource_properties("AWS::Scheduler::Schedule", {
         "ScheduleExpression": "cron(0 1 * * ? *)",
@@ -21,6 +23,17 @@ def test_download_resources():
         "Target": {"RetryPolicy": {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 3600}},
     })
     template.has_resource_properties("AWS::SecretsManager::Secret", {"SecretString": "{}"})
+    layers = template.find_resources("AWS::Lambda::LayerVersion")
+    assert layers
+    assert all(
+        layer["Properties"]["CompatibleRuntimes"] == ["python3.15"]
+        and layer["Properties"]["CompatibleArchitectures"] == ["arm64"]
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2} deployment", layer["Properties"]["Description"])
+        for layer in layers.values()
+    )
+    assert {
+        layer["Properties"]["Content"]["S3Key"] for layer in layers.values()
+    } == {"python3.15/duckdb.zip", "python3.15/PyJWT.zip"}
     parameters = template.to_json()["Parameters"]
     assert parameters["ScheduleState"]["Default"] == "ENABLED"
     assert any(value.get("Default") == "/account/osint" for value in parameters.values())

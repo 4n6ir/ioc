@@ -33,13 +33,15 @@ def test_indicator_resources():
     assert all("kms:EncryptionContext:SecretARN" in statement["Condition"]["ArnLike"] for statement in decrypts)
 
     template.has_resource_properties("AWS::Lambda::Function", {
-        "FunctionName": "indicator", "Runtime": "python3.13", "Architectures": ["arm64"],
+        "FunctionName": "indicator", "Runtime": "python3.15", "Architectures": ["arm64"],
         "MemorySize": 10240, "EphemeralStorage": {"Size": 10240}, "Timeout": 120,
     })
     layers = [resource["Properties"] for resource in template.find_resources("AWS::Lambda::LayerVersion").values()
               if re.fullmatch(r"\d{4}-\d{2}-\d{2} deployment", resource["Properties"].get("Description", ""))]
-    assert {layer["Content"]["S3Key"] for layer in layers} == {"duckdb.zip", "PyJWT.zip"}
-    assert all(layer["CompatibleRuntimes"] == ["python3.13"]
+    assert {layer["Content"]["S3Key"] for layer in layers} == {
+        "python3.15/duckdb.zip", "python3.15/PyJWT.zip",
+    }
+    assert all(layer["CompatibleRuntimes"] == ["python3.15"]
                and layer["CompatibleArchitectures"] == ["arm64"]
                and re.fullmatch(r"\d{4}-\d{2}-\d{2} deployment", layer["Description"])
                for layer in layers)

@@ -23,9 +23,9 @@ class Indicator(Construct):
         layers = [
             lambda_.LayerVersion(
                 self, name,
-                code=lambda_.Code.from_bucket(packages, f"{package}.zip"),
+                code=lambda_.Code.from_bucket(packages, f"python3.15/{package}.zip"),
                 description=f"{date} deployment",
-                compatible_runtimes=[lambda_.Runtime.PYTHON_3_13],
+                compatible_runtimes=[lambda_.Runtime.PYTHON_3_15],
                 compatible_architectures=[lambda_.Architecture.ARM_64],
             )
             for name, package in (("DuckDB", "duckdb"), ("PyJWT", "PyJWT"))
@@ -82,7 +82,7 @@ class Indicator(Construct):
         function = lambda_.Function(
             self, "Function",
             function_name="indicator",
-            runtime=lambda_.Runtime.PYTHON_3_13,
+            runtime=lambda_.Runtime.PYTHON_3_15,
             architecture=lambda_.Architecture.ARM_64,
             code=lambda_.Code.from_asset("indicator", exclude=["__pycache__", "*.pyc"]),
             handler="app.handler",

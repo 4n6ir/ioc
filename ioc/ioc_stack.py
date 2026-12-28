@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from aws_cdk import (
     CfnOutput,
     CfnParameter,
@@ -44,14 +46,15 @@ class IocStack(Stack):
         )
         layer = lambda_.LayerVersion(
             self, "DuckDB",
-            code=lambda_.Code.from_bucket(packages, "duckdb.zip"),
-            compatible_runtimes=[lambda_.Runtime.PYTHON_3_13],
+            description=f"{datetime.now(timezone.utc):%Y-%m-%d} deployment",
+            code=lambda_.Code.from_bucket(packages, "python3.15/duckdb.zip"),
+            compatible_runtimes=[lambda_.Runtime.PYTHON_3_15],
             compatible_architectures=[lambda_.Architecture.ARM_64],
         )
         downloader = lambda_.Function(
             self, "Download",
             function_name="ioc-download",
-            runtime=lambda_.Runtime.PYTHON_3_13,
+            runtime=lambda_.Runtime.PYTHON_3_15,
             architecture=lambda_.Architecture.ARM_64,
             code=lambda_.Code.from_asset("download", exclude=["__pycache__", "*.pyc"]),
             handler="download.handler",

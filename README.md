@@ -1,6 +1,6 @@
 # ioc
 
-An ARM64 Python 3.13 Lambda in **us-east-2** downloads four Domains Monitor ZIP
+An ARM64 Python 3.15 Lambda in **us-east-2** downloads four Domains Monitor ZIP
 feeds and publishes a separate DuckDB file for each in `s3://ioc-<account>-use2/`:
 `full.duckdb`, `quarterlyupdate.duckdb`, `quarterlyremove.duckdb`, and
 `malware.duckdb`. Each file has one table, `dns`, with `sld VARCHAR` and
@@ -55,7 +55,7 @@ is absent from that feed.
 
 ## Indicator search
 
-The ARM64 Python 3.13 Lambda `indicator` reads all four databases from S3 into
+The ARM64 Python 3.15 Lambda `indicator` reads all four databases from S3 into
 its 10 GB `/tmp` storage on a cold invocation. Warm invocations reuse a
 database only when its S3 ETag, last-modified time, and size still match;
 changed files are downloaded again. It has 10 GB memory and a
@@ -92,8 +92,9 @@ function returns an error rather than returning an incomplete result.
 
 ## Deploy
 
-Requires the `lukach` CDK bootstrap and the shared ARM64 layer packages
-`s3://packages-use2-lukach-io/duckdb.zip` and `PyJWT.zip`.
+Requires the `lukach` CDK bootstrap and the shared ARM64 Python 3.15 layer
+packages `s3://packages-use2-lukach-io/python3.15/duckdb.zip` and
+`python3.15/PyJWT.zip`.
 
 On a new stack, disable the schedule until the API secret is set:
 
@@ -142,7 +143,7 @@ asynchronous retries disabled and reserved concurrency one.
 
 ## Indicator
 
-`indicator/` contains the ARM64 Python 3.13 Lambda code. DuckDB and PyJWT with
+`indicator/` contains the ARM64 Python 3.15 Lambda code. DuckDB and PyJWT with
 cryptography are supplied by layers published from the shared S3 packages.
 Their descriptions contain the UTC deployment date. Run `cdk deploy IocStack
 --profile ioc --require-approval never` daily to publish new layer versions;
