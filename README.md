@@ -59,14 +59,62 @@ The ARM64 Python 3.15 Lambda `indicator` reads all four databases from S3 into
 its 10 GB `/tmp` storage on a cold invocation. Warm invocations reuse a
 database only when its S3 ETag, last-modified time, and size still match;
 changed files are downloaded again. It has 10 GB memory and a
-120-second timeout. All four databases must have the metadata table above.
+120-second timeout. Reserved concurrency is capped at five as a cost guardrail;
+this cap covers all Indicator requests, including pages and saved results.
+Requests beyond the cap are throttled; it is not a per-user rate limit.
+All four databases must have the metadata table above.
 Each database is published independently, so a search concurrent with a build
 can see a mixture of feed build times.
 
-After signing in, `GET /dns/Lukach.io` returns the search result as JSON.
-The endpoint requires membership in the Indicator group; results are not
-written to S3. Domains are normalized to lowercase. Responses that would
-exceed 5 MiB return HTTP 413 rather than exceeding Lambda's response limit.
+After signing in, use the Submit button under Indicator R&D to start a search.
+The responsive form validates the final TLD against the current DynamoDB TLD
+set and disables submission for invalid or already saved domains. Searches
+require an active Cognito session with Indicator membership and a same-origin
+empty `POST /dns/<domain>`. Viewing and downloading saved results use
+`GET /results/<domain>` and never start a search.
+Domains are normalized to lowercase.
+If the session expires, data requests return a JSON HTTP 401 response asking
+you to reload the page and sign in, rather than redirecting a background fetch
+to Cognito. Page navigation still starts the normal sign-in flow.
+
+Successful results are saved to `temporary/<domain>.json` in the database
+bucket. Conditional S3 writes reserve the name while searching, preventing
+simultaneous searches or overwriting an existing result. Failed searches remove
+their reservation; an invocation terminated by Lambda can leave a reservation
+until the next successful feed refresh. All Indicator-group users share the
+same saved results; there is no per-user isolation. The bucket blocks public
+access and uses S3-managed encryption. Limit group membership and AWS access to
+the bucket accordingly.
+
+To rerun a saved domain before the next feed refresh, delete only its
+`temporary/<domain>.json` object in S3, then use the refresh icon and submit
+the domain again. Do not delete the DuckDB files, and do not delete a
+reservation while its search is running.
+
+The refresh icon reloads the TLD set
+and the alphabetical saved-domain list without starting searches. Select a
+domain to view its JSON, or its download icon to save the raw JSON locally.
+The result view uses collapsible, counted groups: full SLD matches first,
+then subdomain/contains matches, followed by variations grouped by strategy
+and permutation. Domains within each group are alphabetical. Matching full
+SLD text is highlighted in orange; variation text is highlighted in blue,
+without highlighting the TLD. New, expired, and malware badges reflect the
+JSON's feed flags; the source is shown once above the results. Omitted
+permutation lists still display their count and the 42-match limit notice. Raw
+JSON remains available in a collapsed section and through the download icon.
+`GET /temporary` lists completed domains; `GET /results/<domain>` loads saved
+JSON, with `?download=1` returning an attachment. These endpoints require the
+same authenticated Indicator access. Responses that would exceed 5 MiB return
+HTTP 413 rather than exceeding Lambda's response limit, and oversized searches
+are not saved.
+
+The download Lambda deletes all objects under `temporary/` as its final S3
+operation only after all four DuckDB files have been built and published.
+If any feed fails, saved results are retained. Cleanup failures are reported
+as invocation failures. An in-progress search whose reservation was removed
+by cleanup cannot publish its result and must be resubmitted. There is no
+separate expiration rule for `temporary/`, so a prolonged feed failure can
+leave results and reservations in the bucket.
 
 The result follows the matching categories and permutation strategies in the
 [reference DNS search](https://github.com/johnlukach/osint/blob/main/code/dns.py).
@@ -74,13 +122,26 @@ The input must have exactly two ASCII or punycode labels, and its final label
 must be in the `tld` DynamoDB table in the `/account/osint` account in
 `us-east-2`. Each invocation reads the current TLD set. The OSINT account's
 table resource policy must allow this account to read it.
+
+The input SLD is the label before the dot. Matching and permutation strategies
+depend on its length:
+
+| SLD length | Matching and permutation strategies |
+|---|---|
+| 1-4 | Exact-label and subdomain matches; homoglyph and transposition variations |
+| 5 | Adds contains-SLD matching and keyboard replacements |
+| 6+ | Also adds omission, repetition, hyphenation, insertion, addition, bitsquatting, and vowel swaps |
+
+Generated permutation candidates shorter than two characters are discarded.
+Full SLD, subdomain, and contains-SLD lists are not subject to the 42-match
+cap. Each permutation with more than 42 matches reports its count but omits
+its match list. The 5 MiB response limit still applies to the complete result.
 Results from all feeds are deduplicated by domain. A domain found only in an
 update, remove, or malware feed is included. Each match has `new`, `expired`,
 and `malware` booleans for exact membership in those respective feeds.
 Attribution identifies Domains Monitor as the feed provider, not an independent
-threat-intelligence attribution. Each category or permutation with more than
-42 matches reports its count but omits its match list, except `sld_exact`,
-which is not capped. The full feed's build time is the top-level
+threat-intelligence attribution. Matches can appear in more than one category
+or permutation; the counts are not additive. The full feed's build time is the top-level
 `last_updated`; `feeds` contains the separate metadata for every database.
 
 The JSON records per-feed `copy_seconds`, `cache_hits`, and `search_seconds`,
@@ -157,6 +218,9 @@ authenticated page shows the Indicator R&D heading without
 application tiles. Sign-out revokes the Indicator session and clears the shared
 Cognito browser login. Existing sessions in other applications may remain active
 until they expire or are separately revoked, as noted on the signed-out page.
+Authenticated requests validate the ID token and check the access-token
+session with Cognito. Session cookies use `Secure`, `HttpOnly`, and
+`SameSite=Lax`; search and sign-out POSTs also check the request origin.
 
 The function URL is protected by `AWS_IAM`. CloudFront distribution `EEMH064LJA6JG` is permitted to
 invoke it; the distribution account ID is read from the SSM parameter
@@ -170,9 +234,11 @@ interrupted during the transition. Direct access to the URL requires authorized,
 signed IAM requests. For `PUT` and `POST` requests through CloudFront, clients
 must send the payload's SHA-256 hash in the `x-amz-content-sha256` header.
 CloudFront must forward cookies, query strings, and the `Origin` and `Referer`
-headers, allow `POST` for sign-out, forward `x-amz-content-sha256`, and disable
+headers, allow `POST` for searches and sign-out, forward `x-amz-content-sha256`, and disable
 caching for all Indicator responses, including redirects and errors. The
-sign-out button uses JavaScript to send the required hash for its empty POST.
+search and sign-out buttons use JavaScript to send the required hash for their
+empty POST requests. The origin response timeout must accommodate the
+120-second search Lambda; a viewer timeout does not cancel a running search.
 
 The function, layers, execution role, URL, permissions, and SSM parameter
 are managed in `IocStack`. The execution role reads shared Cognito parameters

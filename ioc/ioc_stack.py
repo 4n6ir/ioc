@@ -73,6 +73,8 @@ class IocStack(Stack):
             bucket.grant_put(downloader, f"{feed}.duckdb")
         bucket.grant_put(downloader, "downloads/*")
         bucket.grant_read(downloader, "downloads/*")
+        bucket.grant_read(downloader, "temporary/*")
+        bucket.grant_delete(downloader, "temporary/*")
         secret.grant_read(downloader)
         Indicator(self, "Indicator", bucket=bucket, packages=packages)
         state = CfnParameter(

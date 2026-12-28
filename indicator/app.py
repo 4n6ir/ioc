@@ -10,6 +10,7 @@ import secrets
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -32,6 +33,7 @@ AUTH = "https://auth.4n6ir.com"
 REGIONS = ("us-east-1", "us-west-2")
 COOKIE_NAMES = ("flow", "id", "access", "refresh")
 AWS_CONFIG = Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 1})
+RESULT_PREFIX = "temporary/"
 PAGE_STYLE = """
 *{box-sizing:border-box}body{margin:0;padding:50px;background:#fff;color:#727272;font:14px/1.5 "Noto Sans","Helvetica Neue",Helvetica,Arial,sans-serif}
 a{color:#267cb9;text-decoration:none}a:hover,a:focus{color:#069;text-decoration:underline}
@@ -45,6 +47,25 @@ p{margin:0 0 20px}.content{padding-bottom:50px}
 .notice{padding:16px 20px;border:1px solid #d5e0e7;border-radius:8px;background:#f8fafb}
 .notice p{margin:0}.notice p+p{margin-top:8px}
 footer{margin-top:auto}
+input,button{font:inherit}button,input,a{-webkit-tap-highlight-color:transparent}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #267cb9;outline-offset:3px}
+.search-form label{display:block;color:#393939;margin-bottom:8px;font-weight:600}
+.search-controls{display:flex;gap:8px;align-items:center}.search-controls input{min-width:0;width:100%;flex:1;border:1px solid #b9c5cc;border-radius:6px;padding:10px 12px;color:#393939;background:#fff;font-size:16px;min-height:44px}
+.action{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #b9c5cc;border-radius:6px;background:#f8fafb;color:#267cb9;padding:10px;min-width:44px;min-height:44px;cursor:pointer}
+.action:hover{background:#eef4f7}.action.primary{background:#267cb9;border-color:#267cb9;color:#fff}.action:disabled{opacity:.45;cursor:not-allowed}
+.icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.hint{font-size:13px;margin:8px 0 16px}.status{margin:0 0 16px;overflow-wrap:anywhere}.status:empty{display:none}
+.saved-list{list-style:none;margin:0 0 20px;padding:0;border-top:1px solid #e5e5e5}.saved-list li{display:flex;align-items:center;gap:8px;border-bottom:1px solid #e5e5e5;padding:4px 0}
+.download{display:inline-flex;align-items:center;justify-content:center;width:44px;min-height:44px;flex-shrink:0}.domain-link{overflow-wrap:anywhere;padding:8px 0;min-height:44px;display:flex;align-items:center}
+.result{min-width:0}.result h3{color:#393939;font-size:16px;overflow-wrap:anywhere}.result pre{background:#f8fafb;border:1px solid #e5e5e5;border-radius:6px;padding:16px;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh;overflow:auto;margin:0}
+.result-meta{font-size:13px;overflow-wrap:anywhere;margin-bottom:12px}.match-legend{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px;font-size:13px}
+.match-exact{background:#fff0e4;color:#983d00}.match-variation{background:#e9f4fb;color:#1f5c85}mark{border-radius:3px;padding:0 2px;font-weight:600}.match-legend span{border-radius:4px;padding:3px 8px}
+.match-group{border:1px solid #d5e0e7;border-radius:6px;margin:0 0 12px;overflow:hidden}.match-group summary{cursor:pointer;min-height:44px;padding:12px;background:#f8fafb;color:#393939;overflow-wrap:anywhere;font-weight:600}.match-group[open]>summary{border-bottom:1px solid #d5e0e7}
+.match-group summary:focus-visible,.raw-json summary:focus-visible{outline:2px solid #267cb9;outline-offset:-3px}.match-group.exact>summary{color:#983d00}.match-group.variation>summary{color:#1f5c85}
+.match-list{margin:0;padding:0 16px 0 40px}.match-list li{padding:12px 0;border-bottom:1px solid #e5e5e5}.match-list li:last-child{border-bottom:0}.match-domain{color:#393939;overflow-wrap:anywhere}
+.match-tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.match-tag{font-size:12px;border:1px solid #d5e0e7;border-radius:12px;padding:1px 8px;color:#52616b;background:#f8fafb}
+.match-tag.new{color:#246439;background:#eef8f0}.match-tag.expired{color:#735022;background:#fff7e9}.match-tag.malware{color:#9b3030;background:#fff0f0}
+.match-note{margin:0;padding:12px 16px;font-size:13px}.permutation-heading{font-size:14px;font-weight:600;color:#393939;overflow-wrap:anywhere;margin:0;padding:12px 16px;background:#f8fafb}.raw-json{margin-top:20px}.raw-json summary{cursor:pointer;padding:10px 0;min-height:44px;color:#267cb9}
 @media(max-width:960px){.layout{grid-template-columns:1fr;gap:20px}.content{border:1px solid #e5e5e5;border-width:1px 0;padding:20px 0;margin-bottom:20px}}
 @media(max-width:480px){body{padding:15px}.wrapper{min-height:calc(100vh - 30px)}.topbar{gap:10px}.brand img{margin:0 auto}}
 """
@@ -116,8 +137,26 @@ def indicator_page(claims=None):
     account = f"<span>{html.escape(email)}</span>" if isinstance(email, str) else ""
     if claims is not None:
         account += '<button class="signout" id="logout" type="button">Sign out</button>'
-        content = ('<p id="error" role="alert"></p><noscript>JavaScript is required to sign out.</noscript>'
-                   '<script src="/logout.js" defer></script>')
+        content = """<form id="search-form" class="search-form">
+<label for="domain">Domain</label><div class="search-controls">
+<input id="domain" name="domain" type="text" placeholder="4n6ir.com" required maxlength="253"
+autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" aria-describedby="domain-hint">
+<button id="submit" class="action primary" type="submit" disabled>Submit</button>
+<button id="refresh" class="action" type="button" aria-label="Refresh saved domains" title="Refresh saved domains">
+<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M18 17a7 7 0 0 1-12 1l-2-3"/></svg>
+</button></div>
+<p id="domain-hint" class="hint">Enter a domain with a valid TLD. Saved domains cannot be submitted again until the feeds refresh.</p>
+</form><p id="status" class="status" role="status" aria-live="polite"></p>
+<p id="error" class="status" role="alert"></p>
+<ul id="saved-domains" class="saved-list" aria-label="Saved domains"></ul>
+<section id="result" class="result" aria-label="Saved search result" hidden>
+<h3 id="result-domain"></h3><p id="result-meta" class="result-meta"></p>
+<div class="match-legend" aria-label="Match highlights"><span class="match-exact">Full SLD text</span>
+<span class="match-variation">Variation text</span></div>
+<div id="result-groups"></div><details class="raw-json"><summary>Raw JSON</summary>
+<pre id="result-json" tabindex="0"></pre></details></section>
+<noscript>JavaScript is required to search and sign out.</noscript>
+<script src="/logout.js" defer></script><script src="/indicator.js" defer></script>"""
     else:
         account = '<a href="/login">Sign in</a>'
         content = ('<div class="notice" role="status"><p><strong>Signed out.</strong></p>'
@@ -359,10 +398,152 @@ def refresh_session(cookies, settings):
     return claims, session_cookies(tokens, settings, refresh["expires"]), tokens["access_token"]
 
 
+class ResultConflict(Exception):
+    pass
+
+
+def json_response(status, payload, cookies=()):
+    result = response(status, json.dumps(payload), cookies=cookies)
+    result["headers"]["content-type"] = "application/json"
+    return result
+
+
+def is_data_path(path):
+    return path in ("/tlds", "/temporary") or path.startswith(("/dns/", "/results/"))
+
+
+def result_response(body, domain, cookies=(), download=False):
+    result = response(200, body, cookies=cookies)
+    result["headers"]["content-type"] = "application/json"
+    if download:
+        result["headers"]["content-disposition"] = f'attachment; filename="{domain}.json"'
+    if len(json.dumps(result).encode("utf-8")) > 5 * 1024 * 1024:
+        return json_response(413, {"error": "Search result is too large."}, cookies)
+    return result
+
+
+def saved_search(s3, domain, context, cookies):
+    bucket, key = os.environ["BUCKET"], f"{RESULT_PREFIX}{domain}.json"
+    search.validate_tld(domain)
+    try:
+        reservation = s3.put_object(
+            Bucket=bucket, Key=key, Body=secrets.token_hex(32).encode(),
+            ContentType="application/json", Metadata={"state": "pending"}, IfNoneMatch="*",
+        )
+    except ClientError as error:
+        if error.response["ResponseMetadata"]["HTTPStatusCode"] in (409, 412):
+            raise ResultConflict("This domain is already saved or being searched. Refresh the list.") from error
+        raise
+    completed = False
+    try:
+        body = json.dumps(search.run(domain, context))
+        result = result_response(body, domain, cookies, download=True)
+        if result["statusCode"] != 200:
+            return result
+        try:
+            s3.put_object(
+                Bucket=bucket, Key=key, Body=body.encode("utf-8"),
+                ContentType="application/json", Metadata={"state": "complete"},
+                IfMatch=reservation["ETag"],
+            )
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] in (404, 409, 412):
+                raise ResultConflict("The feeds refreshed during this search. Please submit again.") from error
+            raise
+        completed = True
+        return result_response(body, domain, cookies)
+    finally:
+        if not completed:
+            try:
+                s3.delete_object(Bucket=bucket, Key=key, IfMatch=reservation["ETag"])
+            except ClientError as error:
+                if error.response["ResponseMetadata"]["HTTPStatusCode"] not in (404, 412):
+                    raise
+                LOG.warning("Search reservation was already removed or replaced for %s", domain)
+
+
+def saved_domains(s3):
+    bucket = os.environ["BUCKET"]
+    domains = []
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=RESULT_PREFIX):
+        for item in page.get("Contents", []):
+            name = item["Key"][len(RESULT_PREFIX):]
+            if not name.endswith(".json"):
+                continue
+            try:
+                domain = search.input_domain({"domain": name[:-5]})
+            except search.InvalidDomain:
+                LOG.warning("Ignoring invalid saved result key %s", item["Key"])
+                continue
+            if name != domain + ".json":
+                LOG.warning("Ignoring noncanonical saved result key %s", item["Key"])
+                continue
+            try:
+                metadata = s3.head_object(Bucket=bucket, Key=item["Key"])
+            except ClientError as error:
+                if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                    raise
+                continue
+            if metadata.get("Metadata", {}).get("state") != "pending":
+                domains.append(domain)
+    return sorted(set(domains))
+
+
+def load_result(s3, domain, cookies, download):
+    try:
+        stored = s3.get_object(Bucket=os.environ["BUCKET"], Key=f"{RESULT_PREFIX}{domain}.json")
+    except ClientError as error:
+        if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+            raise
+        return json_response(404, {"error": "Saved result no longer exists. Refresh the list."}, cookies)
+    with stored["Body"] as stream:
+        if stored.get("Metadata", {}).get("state") == "pending":
+            return json_response(409, {"error": "This domain is still being searched."}, cookies)
+        body = stream.read(5 * 1024 * 1024 + 1)
+    if len(body) > 5 * 1024 * 1024:
+        return json_response(413, {"error": "Search result is too large."}, cookies)
+    return result_response(body.decode("utf-8"), domain, cookies, download)
+
+
+def search_request(event, context, cookies):
+    path = event["rawPath"]
+    method = event["requestContext"]["http"]["method"]
+    try:
+        if path == "/tlds":
+            return json_response(200, {"tlds": search.valid_tlds()}, cookies)
+        s3 = boto3.client("s3")
+        if path == "/temporary":
+            return json_response(200, {"domains": saved_domains(s3)}, cookies)
+        if path.startswith("/dns/"):
+            if method != "POST":
+                return json_response(405, {"error": "Use the Submit button to start a search."}, cookies)
+            headers = event.get("headers") or {}
+            origin, referer = headers.get("origin"), headers.get("referer", "")
+            if origin != ORIGIN and not (origin is None and referer.startswith(ORIGIN + "/")):
+                return json_response(403, {"error": "Invalid search request."}, cookies)
+            if event.get("body"):
+                return json_response(400, {"error": "Search requests must have an empty body."}, cookies)
+            domain = search.input_domain({"domain": unquote(path[len("/dns/"):])})
+            return saved_search(s3, domain, context, cookies)
+        domain = search.input_domain({"domain": unquote(path[len("/results/"):])})
+        query = parse_qs(event.get("rawQueryString", ""), max_num_fields=20)
+        return load_result(s3, domain, cookies, query.get("download") == ["1"])
+    except search.InvalidDomain as error:
+        LOG.info("Rejected invalid search domain: %s", error)
+        return json_response(400, {"error": str(error)}, cookies)
+    except ResultConflict as error:
+        LOG.info("Rejected conflicting search: %s", error)
+        return json_response(409, {"error": str(error)}, cookies)
+    except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError, search.duckdb.Error):
+        LOG.exception("Indicator search or saved result request failed")
+        return json_response(503, {"error": "Search is temporarily unavailable."}, cookies)
+
+
 def handle(event, context):
     method = event.get("requestContext", {}).get("http", {}).get("method")
     path = event.get("rawPath", "")
-    if method not in ("GET", "POST") or (method == "POST" and path != "/logout"):
+    data_request = is_data_path(path)
+    if method not in ("GET", "POST") or (method == "POST" and path != "/logout" and not path.startswith("/dns/")):
         return response(405, "Method not allowed")
     cookies = request_cookies(event)
     if path == "/signed-out" and method == "GET":
@@ -371,6 +552,10 @@ def handle(event, context):
         return response(302, location="/signed-out", cookies=[cookie("signed-out", "", 0)])
     if path == "/logout.js" and method == "GET":
         result = response(200, LOGOUT_SCRIPT)
+        result["headers"]["content-type"] = "application/javascript; charset=utf-8"
+        return result
+    if path == "/indicator.js" and method == "GET":
+        result = response(200, Path(__file__).with_name("indicator.js").read_text(encoding="utf-8"))
         result["headers"]["content-type"] = "application/javascript; charset=utf-8"
         return result
     settings = config()
@@ -436,23 +621,16 @@ def handle(event, context):
             if not active(access_token, claims):
                 raise AuthServiceError("Refreshed Cognito session is not active")
     if not claims:
+        if data_request:
+            return json_response(401, {"error": "Your session has expired. Reload the page to sign in again."},
+                                 clear_cookies())
         return start_login(settings)
     if not authorized(claims):
+        if data_request:
+            return json_response(403, {"error": "Your account does not have Indicator access."}, clear_cookies())
         return response(403, "Your account does not have Indicator access.", cookies=clear_cookies())
-    if path.startswith("/dns/") and method == "GET":
-        try:
-            payload = search.run(unquote(path[len("/dns/"):]), context)
-        except search.InvalidDomain as error:
-            result = response(400, json.dumps({"error": str(error)}), cookies=updated)
-        except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError, search.duckdb.Error):
-            LOG.exception("Indicator search failed")
-            result = response(503, json.dumps({"error": "Search is temporarily unavailable."}), cookies=updated)
-        else:
-            result = response(200, json.dumps(payload), cookies=updated)
-            if len(json.dumps(result).encode("utf-8")) > 5 * 1024 * 1024:
-                result = response(413, json.dumps({"error": "Search result is too large."}), cookies=updated)
-        result["headers"]["content-type"] = "application/json"
-        return result
+    if data_request:
+        return search_request(event, context, updated)
     if path != "/":
         return response(404, "Not found", cookies=updated)
     return response(200, indicator_page(claims), cookies=updated)
@@ -465,4 +643,6 @@ def handler(event, context):
         return response(400, "Invalid request")
     except (AuthServiceError, BotoCoreError, ClientError, jwt.PyJWTError, URLError, TimeoutError, ValueError) as error:
         LOG.error("Indicator authentication failed: %s", type(error).__name__)
+        if is_data_path(event.get("rawPath", "")):
+            return json_response(503, {"error": "Authentication is temporarily unavailable."})
         return response(503, "Authentication is temporarily unavailable.")

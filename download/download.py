@@ -234,4 +234,17 @@ def handler(event, context):
             failures.append(feed)
     if failures:
         raise RuntimeError(f"Failed feeds: {', '.join(failures)}; see logs for details")
+    for page in s3.get_paginator("list_objects_v2").paginate(
+        Bucket=os.environ["BUCKET"], Prefix="temporary/",
+    ):
+        objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+        if objects:
+            check_time(context)
+            deleted = s3.delete_objects(
+                Bucket=os.environ["BUCKET"], Delete={"Objects": objects, "Quiet": True},
+            )
+            if deleted.get("Errors"):
+                logger.error("Temporary result cleanup failed: %s", deleted["Errors"])
+                raise RuntimeError("Temporary result cleanup failed; see logs for details")
+            logger.info("Deleted %s temporary search objects", len(objects))
     return results

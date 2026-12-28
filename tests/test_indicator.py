@@ -1,9 +1,11 @@
 import base64
 import hashlib
+import io
 import json
 import re
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import aws_cdk as cdk
@@ -11,6 +13,7 @@ import jwt
 import pytest
 from aws_cdk.assertions import Template
 from cryptography.hazmat.primitives.asymmetric import rsa
+from botocore.exceptions import ClientError
 
 from indicator import app as indicator_app
 from ioc.ioc_stack import IocStack
@@ -31,10 +34,23 @@ def test_indicator_resources():
     decrypts = [statement for statement in statements if statement["Action"] == "kms:Decrypt"]
     assert len(decrypts) == 2
     assert all("kms:EncryptionContext:SecretARN" in statement["Condition"]["ArnLike"] for statement in decrypts)
+    assert any(
+        "s3:PutObject" in statement["Action"]
+        and "/temporary/*" in json.dumps(statement.get("Resource"))
+        for statement in statements
+    )
+    assert any(
+        any(action.startswith("s3:DeleteObject") for action in (
+            [statement["Action"]] if isinstance(statement["Action"], str) else statement["Action"]
+        ))
+        and "/temporary/*" in json.dumps(statement.get("Resource"))
+        for statement in statements
+    )
 
     template.has_resource_properties("AWS::Lambda::Function", {
         "FunctionName": "indicator", "Runtime": "python3.15", "Architectures": ["arm64"],
         "MemorySize": 10240, "EphemeralStorage": {"Size": 10240}, "Timeout": 120,
+        "ReservedConcurrentExecutions": 5,
     })
     layers = [resource["Properties"] for resource in template.find_resources("AWS::Lambda::LayerVersion").values()
               if re.fullmatch(r"\d{4}-\d{2}-\d{2} deployment", resource["Properties"].get("Description", ""))]
@@ -117,6 +133,61 @@ def event(path="/", method="GET", cookies=(), query="", headers=None):
     }
 
 
+@pytest.fixture
+def saved_s3(monkeypatch):
+    objects = {}
+    s3 = Mock()
+
+    def failure(status):
+        return ClientError(
+            {"Error": {"Code": str(status)}, "ResponseMetadata": {"HTTPStatusCode": status}}, "S3",
+        )
+
+    def put(Bucket, Key, Body, ContentType, Metadata, IfNoneMatch=None, IfMatch=None):
+        if IfNoneMatch == "*" and Key in objects:
+            raise failure(412)
+        if IfMatch is not None and Key not in objects:
+            raise failure(404)
+        if IfMatch is not None and objects.get(Key, {}).get("ETag") != IfMatch:
+            raise failure(412)
+        etag = '"' + hashlib.sha256(Body).hexdigest() + '"'
+        objects[Key] = {"Body": Body, "ETag": etag, "Metadata": Metadata}
+        return {"ETag": etag}
+
+    def delete(Bucket, Key, IfMatch):
+        if Key in objects and objects[Key]["ETag"] != IfMatch:
+            raise failure(412)
+        objects.pop(Key, None)
+
+    def head(Bucket, Key):
+        if Key not in objects:
+            raise failure(404)
+        return objects[Key]
+
+    def get(Bucket, Key):
+        return {**head(Bucket, Key), "Body": io.BytesIO(objects[Key]["Body"])}
+
+    s3.put_object.side_effect = put
+    s3.delete_object.side_effect = delete
+    s3.head_object.side_effect = head
+    s3.get_object.side_effect = get
+    s3.get_paginator.return_value.paginate.side_effect = lambda **kwargs: [
+        {"Contents": [{"Key": key} for key in objects if key.startswith(kwargs["Prefix"])]},
+    ]
+    monkeypatch.setenv("BUCKET", "test-bucket")
+    monkeypatch.setattr(indicator_app.boto3, "client", lambda service: s3)
+    monkeypatch.setattr(indicator_app.search, "valid_tlds", lambda: ["com", "io"])
+    return SimpleNamespace(client=s3, objects=objects, failure=failure)
+
+
+def search_event(auth, domain="Lukach.io", **kwargs):
+    return event(
+        f"/dns/{domain}", method="POST",
+        cookies=[f"__Host-id={auth.token()}", "__Host-access=valid"],
+        headers={"origin": indicator_app.ORIGIN}, **kwargs,
+    )
+
+
 def browser_cookies(result):
     return [header.split(";", 1)[0] for header in result.get("cookies", [])
             if "Max-Age=0" not in header]
@@ -156,7 +227,9 @@ def test_login_and_authorized_session(auth):
     result = indicator_app.handler(event(cookies=session), None)
     assert result["statusCode"] == 200
     assert "<h2>Indicator R&amp;D</h2>" in result["body"]
-    assert "<h3" not in result["body"]
+    assert '<form id="search-form"' in result["body"]
+    assert '<button id="submit"' in result["body"]
+    assert '<script src="/indicator.js" defer></script>' in result["body"]
     assert "Forensic Incident Response" not in result["body"]
     assert 'class="tile"' not in result["body"]
     assert "https://cdn.4n6ir.com/uglygreen.png" in result["body"]
@@ -165,13 +238,13 @@ def test_login_and_authorized_session(auth):
     assert all("Secure; HttpOnly; SameSite=Lax" in c for c in callback["cookies"])
 
 
-def test_search_requires_indicator_session_and_returns_json(auth):
+def test_search_requires_indicator_session_and_returns_json(auth, saved_s3):
     searches = []
     auth.monkeypatch.setattr(
         indicator_app.search, "run",
         lambda domain, context: searches.append(domain) or {"domain": domain},
     )
-    assert indicator_app.handler(event("/dns/Lukach.io"), None)["statusCode"] == 302
+    assert indicator_app.handler(event("/dns/Lukach.io"), None)["statusCode"] == 401
     no_group = auth.token(groups=["Dashboard"])
     denied = indicator_app.handler(
         event("/dns/Lukach.io", cookies=[f"__Host-id={no_group}", "__Host-access=valid"]), None,
@@ -179,20 +252,22 @@ def test_search_requires_indicator_session_and_returns_json(auth):
     assert denied["statusCode"] == 403
     assert not searches
 
-    token = auth.token()
     result = indicator_app.handler(
-        event("/dns/Lukach.io", cookies=[f"__Host-id={token}", "__Host-access=valid"]), None,
+        search_event(auth), None,
     )
     assert result["statusCode"] == 200
     assert result["headers"]["content-type"] == "application/json"
     assert result["headers"]["cache-control"] == "no-store"
-    assert json.loads(result["body"]) == {"domain": "Lukach.io"}
-    assert searches == ["Lukach.io"]
+    assert json.loads(result["body"]) == {"domain": "lukach.io"}
+    assert searches == ["lukach.io"]
+    assert saved_s3.objects["temporary/lukach.io.json"]["Body"] == result["body"].encode()
+    duplicate = indicator_app.handler(search_event(auth, "LUKACH.IO."), None)
+    assert duplicate["statusCode"] == 409
+    assert searches == ["lukach.io"]
 
 
-def test_search_errors_are_reported_without_affecting_login(auth):
-    token = auth.token()
-    request = event("/dns/invalid", cookies=[f"__Host-id={token}", "__Host-access=valid"])
+def test_search_errors_are_reported_without_affecting_login(auth, saved_s3):
+    request = search_event(auth)
 
     def fail(error):
         def run(domain, context):
@@ -207,16 +282,123 @@ def test_search_errors_are_reported_without_affecting_login(auth):
     unavailable = indicator_app.handler(request, None)
     assert unavailable["statusCode"] == 503
     assert json.loads(unavailable["body"]) == {"error": "Search is temporarily unavailable."}
+    assert not saved_s3.objects
 
 
-def test_search_rejects_oversized_lambda_response(auth):
+def test_search_rejects_oversized_lambda_response(auth, saved_s3):
     auth.monkeypatch.setattr(indicator_app.search, "run", lambda domain, context: {"data": "x" * (5 * 1024 * 1024)})
-    token = auth.token()
     result = indicator_app.handler(
-        event("/dns/example.com", cookies=[f"__Host-id={token}", "__Host-access=valid"]), None,
+        search_event(auth, "example.com"), None,
     )
     assert result["statusCode"] == 413
     assert json.loads(result["body"]) == {"error": "Search result is too large."}
+    assert not saved_s3.objects
+
+
+def test_only_same_origin_authenticated_submit_can_start_search(auth, saved_s3):
+    run = Mock(return_value={"domain": "lukach.io"})
+    auth.monkeypatch.setattr(indicator_app.search, "run", run)
+    assert indicator_app.handler(event("/dns/lukach.io", "POST"), None)["statusCode"] == 401
+    cookies = [f"__Host-id={auth.token()}", "__Host-access=valid"]
+    assert indicator_app.handler(event("/dns/lukach.io", cookies=cookies), None)["statusCode"] == 405
+    assert indicator_app.handler(
+        event("/dns/lukach.io", "POST", cookies, headers={"origin": "https://evil.example"}), None,
+    )["statusCode"] == 403
+    assert indicator_app.handler(event("/dns/lukach.io", "POST", cookies), None)["statusCode"] == 403
+    assert indicator_app.handler(search_event(auth, "invalid"), None)["statusCode"] == 400
+    assert indicator_app.handler(search_event(auth, "name.invalid"), None)["statusCode"] == 400
+    run.assert_not_called()
+    saved_s3.client.put_object.assert_not_called()
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_pending_search_blocks_duplicate_and_feed_cleanup_prevents_publish(auth, saved_s3, replacement):
+    nested = []
+
+    def run(domain, context):
+        nested.append(indicator_app.handler(search_event(auth, domain), None)["statusCode"])
+        saved_s3.objects.clear()
+        if replacement:
+            saved_s3.objects[f"temporary/{domain}.json"] = {
+                "Body": b"new reservation", "ETag": '"new"', "Metadata": {"state": "pending"},
+            }
+        return {"domain": domain}
+
+    auth.monkeypatch.setattr(indicator_app.search, "run", run)
+    result = indicator_app.handler(search_event(auth), None)
+    assert nested == [409]
+    assert result["statusCode"] == 409
+    if replacement:
+        assert saved_s3.objects["temporary/lukach.io.json"]["Body"] == b"new reservation"
+    else:
+        assert not saved_s3.objects
+
+
+def test_saved_results_are_sorted_loaded_and_downloaded_without_search(auth, saved_s3):
+    raw = b'{"domain": "a.com", "matches": []}'
+    saved_s3.objects.update({
+        "temporary/z.io.json": {"Body": b'{}', "Metadata": {"state": "complete"}},
+        "temporary/a.com.json": {"Body": raw, "Metadata": {"state": "complete"}},
+        "temporary/pending.io.json": {"Body": b"reservation", "Metadata": {"state": "pending"}},
+    })
+    saved_s3.client.get_paginator.return_value.paginate.return_value = [
+        {"Contents": [{"Key": "temporary/z.io.json"}, {"Key": "temporary/pending.io.json"}]},
+        {"Contents": [{"Key": "temporary/a.com.json"}]},
+    ]
+    saved_s3.client.get_paginator.return_value.paginate.side_effect = None
+    run = Mock()
+    auth.monkeypatch.setattr(indicator_app.search, "run", run)
+    cookies = [f"__Host-id={auth.token()}", "__Host-access=valid"]
+    listed = indicator_app.handler(event("/temporary", cookies=cookies), None)
+    assert json.loads(listed["body"]) == {"domains": ["a.com", "z.io"]}
+    loaded = indicator_app.handler(event("/results/a.com", cookies=cookies), None)
+    assert loaded["body"].encode() == raw
+    downloaded = indicator_app.handler(event("/results/a.com", cookies=cookies, query="download=1"), None)
+    assert downloaded["body"] == loaded["body"]
+    assert downloaded["headers"]["content-disposition"] == 'attachment; filename="a.com.json"'
+    assert indicator_app.handler(event("/results/missing.com", cookies=cookies), None)["statusCode"] == 404
+    assert indicator_app.handler(event("/results/pending.io", cookies=cookies), None)["statusCode"] == 409
+    for path in ("/temporary", "/results/a.com", "/tlds"):
+        assert indicator_app.handler(event(path), None)["statusCode"] == 401
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["/temporary", "/results/a.com", "/tlds", "/dns/a.com"])
+def test_expired_data_requests_return_json_without_cognito_redirect(auth, path):
+    expired = auth.token(exp=int(time.time()) - 1)
+    result = indicator_app.handler(event(path, cookies=[f"__Host-id={expired}"]), None)
+    assert result["statusCode"] == 401
+    assert result["headers"]["content-type"] == "application/json"
+    assert "location" not in result["headers"]
+    assert "Reload the page to sign in again." in json.loads(result["body"])["error"]
+    assert all("Max-Age=0" in value for value in result["cookies"])
+    assert indicator_app.handler(event(), None)["statusCode"] == 302
+
+
+def test_data_authentication_failure_returns_json(auth):
+    auth.monkeypatch.setattr(indicator_app, "config", Mock(side_effect=indicator_app.AuthServiceError("unavailable")))
+    result = indicator_app.handler(event("/temporary"), None)
+    assert result["statusCode"] == 503
+    assert json.loads(result["body"]) == {"error": "Authentication is temporarily unavailable."}
+    assert "location" not in result["headers"]
+
+
+def test_saved_result_storage_errors_are_not_hidden(auth, saved_s3):
+    saved_s3.client.put_object.side_effect = saved_s3.failure(403)
+    run = Mock()
+    auth.monkeypatch.setattr(indicator_app.search, "run", run)
+    assert indicator_app.handler(search_event(auth), None)["statusCode"] == 503
+    run.assert_not_called()
+
+
+def test_result_response_enforces_exact_serialized_limit():
+    base = indicator_app.result_response("", "example.com", download=True)
+    size = len(json.dumps(base).encode("utf-8"))
+    body = "x" * (5 * 1024 * 1024 - size)
+    accepted = indicator_app.result_response(body, "example.com", download=True)
+    assert accepted["statusCode"] == 200
+    assert len(json.dumps(accepted).encode("utf-8")) == 5 * 1024 * 1024
+    assert indicator_app.result_response(body + "x", "example.com", download=True)["statusCode"] == 413
 
 
 def test_indicator_page_escapes_account_and_authorizes_its_styles(auth):

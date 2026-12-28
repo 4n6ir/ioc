@@ -50,7 +50,7 @@ def input_domain(event):
     return domain
 
 
-def validate_tld(domain):
+def valid_tlds():
     response = boto3.client("dynamodb").get_item(
         TableName=os.environ["TLD_TABLE"],
         Key={"pk": {"S": "TLD#"}, "sk": {"S": "TLD#"}},
@@ -60,7 +60,11 @@ def validate_tld(domain):
     labels = response.get("Item", {}).get("tlds", {}).get("SS")
     if not isinstance(labels, list) or not labels or not all(isinstance(label, str) for label in labels):
         raise ValueError("TLD table contains no valid TLD set")
-    if domain.rsplit(".", 1)[1] not in labels:
+    return sorted(set(labels))
+
+
+def validate_tld(domain):
+    if domain.rsplit(".", 1)[1] not in valid_tlds():
         raise InvalidDomain("Domain TLD is not in the TLD table")
 
 
@@ -206,9 +210,9 @@ def search(domain, directory, context, working_directory):
                 }
                 if label == sld:
                     category = "sld_exact" if found == sld else "subdomains"
-                    record_match(sections[category], entry, limited=category != "sld_exact")
+                    record_match(sections[category], entry, limited=False)
                 elif len(sld) >= 5 and sld in found:
-                    record_match(sections["sld_contains"], entry)
+                    record_match(sections["sld_contains"], entry, limited=False)
                 if len(sld) < 5:
                     found_terms = {label} if label in matches else set()
                 else:

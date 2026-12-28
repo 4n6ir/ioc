@@ -113,6 +113,7 @@ def test_handler_publishes_only_completed_databases(monkeypatch, failure, caplog
     secrets = Mock()
     secrets.get_secret_value.return_value = {"SecretString": '{"key":"test-key"}'}
     s3 = Mock()
+    s3.get_paginator.return_value.paginate.return_value = []
     s3.head_object.side_effect = ClientError(
         {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject",
     )
@@ -164,6 +165,46 @@ def test_handler_publishes_only_completed_databases(monkeypatch, failure, caplog
         "full.duckdb", "quarterlyupdate.duckdb", "quarterlyremove.duckdb", "malware.duckdb",
     }
     assert s3.upload_file.call_count == 8 - (failure == "build")
+    if failure is not None:
+        s3.get_paginator.assert_not_called()
+
+
+@pytest.mark.parametrize("delete_error", [False, True])
+def test_temporary_cleanup_is_last_after_all_feeds_publish(monkeypatch, delete_error):
+    monkeypatch.setenv("BUCKET", "test-bucket")
+    s3 = Mock()
+    order = []
+    monkeypatch.setattr(download.boto3, "client", lambda service: s3)
+
+    def process(client, feed, context):
+        order.append(feed)
+        return {"rows": 1}
+
+    def pages(**kwargs):
+        assert order == list(download.FEEDS)
+        assert kwargs == {"Bucket": "test-bucket", "Prefix": "temporary/"}
+        return [
+            {"Contents": [{"Key": f"temporary/name{i}.com.json"} for i in range(1000)]},
+            {"Contents": [{"Key": "temporary/last.com.json"}]},
+        ]
+
+    def delete(Bucket, Delete):
+        order.append("cleanup")
+        assert Bucket == "test-bucket"
+        assert all(item["Key"].startswith("temporary/") for item in Delete["Objects"])
+        return {"Errors": [{"Key": "temporary/last.com.json", "Code": "AccessDenied"}]} if delete_error else {}
+
+    monkeypatch.setattr(download, "process_feed", process)
+    s3.get_paginator.return_value.paginate.side_effect = pages
+    s3.delete_objects.side_effect = delete
+    if delete_error:
+        with pytest.raises(RuntimeError, match="Temporary result cleanup failed"):
+            download.handler({}, None)
+    else:
+        assert list(download.handler({}, None)) == list(download.FEEDS)
+        assert [len(call.kwargs["Delete"]["Objects"]) for call in s3.delete_objects.call_args_list] == [1000, 1]
+    assert order[:4] == list(download.FEEDS)
+    assert all(item == "cleanup" for item in order[4:])
 
 
 def test_handler_reports_all_failures_after_trying_every_feed(monkeypatch):

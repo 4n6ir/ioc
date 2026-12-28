@@ -62,13 +62,24 @@ def test_short_names_only_match_entire_label(tmp_path):
                for item in result["matches"]["permutations"]["transposition"])
 
 
-def test_omits_large_groups_but_counts_unique_domains(tmp_path):
-    names = [f"sub{i}.lukach.com" for i in range(43)]
+def test_large_sld_groups_are_retained_but_variations_remain_capped(tmp_path):
+    subdomains = [f"sub{i}.lukach.com" for i in range(43)]
+    contains = [f"prefix{i}lukach.com" for i in range(43)]
+    variations = [f"prefix{i}lukcah.com" for i in range(43)]
+    names = subdomains + contains + variations
     databases(tmp_path, {"full": names, "quarterlyremove": names})
     result = search.search("lukach.com", str(tmp_path), None, str(tmp_path))
-    assert result["matches"]["subdomains"] == {
-        "count": 43, "matches": [], "matches_omitted": True,
-    }
+    for key, domains in (("subdomains", subdomains), ("sld_contains", contains)):
+        section = result["matches"][key]
+        assert section["count"] == 43
+        assert section["matches_omitted"] is False
+        assert [entry["domain"] for entry in section["matches"]] == sorted(domains)
+        assert all(entry["expired"] for entry in section["matches"])
+    variation = next(item for item in result["matches"]["permutations"]["transposition"]
+                     if item["permutation"] == "lukcah")
+    assert variation["count"] == 43
+    assert variation["matches"] == []
+    assert variation["matches_omitted"] is True
 
 
 @pytest.mark.parametrize("event", [{}, {"domain": "bad"},

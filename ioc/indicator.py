@@ -78,6 +78,7 @@ class Indicator(Construct):
         role.add_to_policy(iam.PolicyStatement(actions=["dynamodb:GetItem"], resources=[tld_table_arn]))
         for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware"):
             bucket.grant_read(role, f"{feed}.duckdb")
+        bucket.grant_read_write(role, "temporary/*")
 
         function = lambda_.Function(
             self, "Function",
@@ -91,6 +92,7 @@ class Indicator(Construct):
             memory_size=10240,
             ephemeral_storage_size=Size.gibibytes(10),
             timeout=Duration.seconds(120),
+            reserved_concurrent_executions=5,
             log_retention=logs.RetentionDays.ONE_WEEK,
             environment={
                 "COGNITO_ACCOUNT": cognito_account,
