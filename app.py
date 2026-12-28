@@ -6,6 +6,7 @@ os.environ.setdefault("JSII_RUNTIME_PACKAGE_CACHE_ROOT", os.path.expanduser("~/.
 import aws_cdk as cdk
 
 from ioc.ioc_stack import IocStack
+from ioc.ci_stack import IocCiStack
 app = cdk.App()
 env = cdk.Environment(account=os.getenv("CDK_DEFAULT_ACCOUNT"), region="us-east-2")
 
@@ -15,6 +16,7 @@ def stack_options():
 
 
 IocStack(app, "IocStack", **stack_options())
+IocCiStack(app, "IocCiStack", **stack_options())
 
 cdk.Tags.of(app).add("Alias", "ioc")
 cdk.Tags.of(app).add("GitHub", "https://github.com/johnlukach/ioc")

@@ -202,6 +202,43 @@ EventBridge Scheduler invokes daily at **01:00 Europe/Berlin** (CET in winter,
 CEST in summer), with no flexible window or automatic retries. Lambda also has
 asynchronous retries disabled and reserved concurrency one.
 
+### GitHub Actions
+
+`IocCiStack` provisions the `ioc` CodeBuild GitHub Actions runner and a GitHub
+OIDC deployment role in us-east-2. The workflow runs on manual dispatch and
+monthly at 02:00 UTC on the first day; it tests first and deploys `IocStack`
+and `IocCiStack` from the committed `main` branch. It does not deploy on push.
+The monthly schedule also refreshes date-stamped layers; it does not refresh
+them daily.
+
+The runner uses the existing available GitHub CodeConnections connection named
+`ioc`. Its GitHub App installation must have access to `4n6ir/ioc` and
+permission to manage webhooks. Bootstrap the runner once:
+
+```bash
+cdk deploy IocCiStack --profile ioc --require-approval never \
+  --parameters "IocCiStack:GitHubConnectionArn=$(aws codeconnections list-connections \
+    --profile ioc --region us-east-2 \
+    --query "Connections[?ConnectionName=='ioc' && ProviderType=='GitHub' && ConnectionStatus=='AVAILABLE'].ConnectionArn | [0]" \
+    --output text)"
+```
+
+Confirm the query returns the intended connection ARN, not `None`. Subsequent
+deployments retain the parameter. Set the repository Actions secret `ROLE` to
+the `GitHubActionsRoleArn` stack output before running the workflow. The role
+trusts only the immutable `4n6ir/ioc` identity on `main`; protect that branch
+and restrict who can dispatch workflows or modify the repository. The OIDC
+role can assume the account's CDK bootstrap deploy, file-publishing, and lookup
+roles. Those bootstrap roles determine its effective deployment permissions;
+this is not limited to individual resources in `IocStack`.
+
+The CodeBuild runner service role handles the GitHub connection, source, and
+logs; deployment uses the OIDC role. The runner needs access to GitHub, AWS,
+npm, and PyPI. The workflow uses the managed CodeBuild standard 7.0 image,
+Python 3.13 for tests and synthesis, and the Lambda functions' configured
+Python 3.15 runtime. CodeBuild charges for build time. Local uncommitted changes
+are not included in GitHub Actions runs.
+
 ## Indicator
 
 `indicator/` contains the ARM64 Python 3.15 Lambda code. DuckDB and PyJWT with

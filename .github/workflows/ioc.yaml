@@ -1,0 +1,34 @@
+name: ioc
+
+on:
+  schedule:
+    - cron: '0 2 1 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ioc-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: codebuild-ioc-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.ROLE }}
+          aws-region: us-east-2
+      - run: npm install -g aws-cdk
+      - run: |
+          PYENV_VERSION="${PYTHON_313_VERSION:?}" python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - run: python -m pytest -q
+      - run: cdk deploy IocStack IocCiStack --require-approval never
