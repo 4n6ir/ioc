@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -22,7 +23,9 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 TEMP_PREFIX = "ioc-download-"
-FEEDS = ("full", "quarterlyupdate", "quarterlyremove", "malware")
+FEEDS = ("full", "quarterlyupdate", "quarterlyremove", "malware", "dailyupdate", "dailyremove")
+DAILY_FEEDS = ("dailyupdate", "dailyremove")
+MANIFEST_KEY = "daily/manifest.json"
 BATCH_BYTES = 128 * 1024 * 1024
 RESERVE_BYTES = 256 * 1024 * 1024
 TRANSFER_CONFIG = TransferConfig(
@@ -223,7 +226,11 @@ def handler(event, context):
             raise RuntimeError(f"Unexpected download temporary path: {path}")
         shutil.rmtree(path)
     check_time(context)
+    run_id = str(uuid.uuid4())
     s3 = boto3.client("s3")
+    bucket = os.environ["BUCKET"]
+    s3.delete_object(Bucket=bucket, Key=MANIFEST_KEY)
+    run_day = datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat()
     results = {}
     failures = []
     for feed in FEEDS:
@@ -247,4 +254,14 @@ def handler(event, context):
                 logger.error("Temporary result cleanup failed: %s", deleted["Errors"])
                 raise RuntimeError("Temporary result cleanup failed; see logs for details")
             logger.info("Deleted %s temporary search objects", len(objects))
+    identities = {
+        feed: s3.head_object(Bucket=bucket, Key=f"{feed}.duckdb")["ETag"]
+        for feed in DAILY_FEEDS
+    }
+    if datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat() != run_day:
+        raise RuntimeError("Download crossed the Berlin calendar day")
+    s3.put_object(
+        Bucket=bucket, Key=MANIFEST_KEY, ContentType="application/json",
+        Body=json.dumps({"run_id": run_id, "day": run_day, "feeds": identities}).encode(),
+    )
     return results

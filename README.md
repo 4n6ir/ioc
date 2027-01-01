@@ -1,9 +1,10 @@
 # ioc
 
-An ARM64 Python 3.15 Lambda in **us-east-2** downloads four Domains Monitor ZIP
+An ARM64 Python 3.15 Lambda in **us-east-2** downloads six Domains Monitor ZIP
 feeds and publishes a separate DuckDB file for each in `s3://ioc-<account>-use2/`:
 `full.duckdb`, `quarterlyupdate.duckdb`, `quarterlyremove.duckdb`, and
-`malware.duckdb`. Each file has one table, `dns`, with `sld VARCHAR` and
+`malware.duckdb`, plus `dailyupdate.duckdb` and `dailyremove.duckdb` for Watch.
+Each file has one table, `dns`, with `sld VARCHAR` and
 `tld VARCHAR`. Every valid feed row is retained. Each file also has one
 `metadata` row containing `feed`, `source`, `last_updated`, `source_count`,
 and `row_count`. `last_updated` is the UTC database build time, not the
@@ -108,8 +109,8 @@ same authenticated Indicator access. Responses that would exceed 5 MiB return
 HTTP 413 rather than exceeding Lambda's response limit, and oversized searches
 are not saved.
 
-The download Lambda deletes all objects under `temporary/` as its final S3
-operation only after all four DuckDB files have been built and published.
+The download Lambda deletes all objects under `temporary/` only after all six
+DuckDB files have been built and published.
 If any feed fails, saved results are retained. Cleanup failures are reported
 as invocation failures. An in-progress search whose reservation was removed
 by cleanup cannot publish its result and must be resubmitted. There is no
@@ -151,6 +152,52 @@ logs are retained for seven days. Lambda may discard its cache at any time.
 Broad searches can require substantial CPU, temporary storage, and time; the
 function returns an error rather than returning an incomplete result.
 
+## Domain Watch
+
+The authenticated Indicator page has **Research** and **Watch** buttons.
+Research retains the existing shared, manual searches and uses only the four
+original feeds. Watch validates domains against the same TLD table and stores
+each watch in the retained `ioc-watch` DynamoDB table in us-east-2. A user can
+list, view and delete only their own watches. The email is taken from the
+signed-in Cognito ID token when the watch is added; it cannot be entered in
+the form. Delete and recreate a watch to use a changed account email.
+The table uses paginated key queries, never scans. Watch results are private,
+stored separately under `watch/` in S3, and replaced by the latest run; a new
+watch has no result until it is processed.
+
+EventBridge Scheduler invokes the Watch monitor at **02:00 Europe/Berlin**,
+one hour after the scheduled download at 01:00. When clocks advance in spring,
+02:00 does not exist and Scheduler skips that day's Watch run; when clocks
+fall back, Scheduler invokes it once. Manual downloads do not schedule a Watch
+run. The downloader invalidates `daily/manifest.json` at the start and
+publishes a run-specific manifest only after all six feeds and the Research
+cleanup succeed. The monitor requires today's Europe/Berlin date and matching
+S3 ETags for both daily databases. Queue workers also verify that their run ID
+still matches the manifest. These checks verify the downloaded build, not when
+Domains Monitor last updated its source.
+
+The Indicator Lambda processes queued watches with at most two concurrent
+queue workers, leaving capacity for the web UI. The queue retries failures
+and moves them to a dead-letter queue after three receives. Searches reuse
+Research's matching and permutation rules but read only the two daily feeds;
+the daily update and remove matches are labeled New and Expired. A run with
+no matches saves the empty result and sends no email. A matching run sends a
+short HTML email asking the user to sign in, through the Notify gateway in
+us-east-2; users select the watch on the site to see its complete
+Research-style result.
+To stay within the Lambda response limit, a watch result whose JSON-encoded
+body exceeds 4 MiB fails rather than sending an alert that cannot be viewed.
+
+`/account/notify` in us-east-2 must contain the Notify account ID. The Notify
+gateway's resource policy must permit the IOC account, and Notify's us-east-2
+sender queue must be enabled and SES ready. Gateway acceptance means queued,
+not delivered. Stable request IDs reduce duplicate alerts on retries, but
+Notify's delivery is at least once. Failures are recorded in the download and
+Indicator CloudWatch logs and the Watch dead-letter queue; no alarms are
+configured. A failed or delayed run does not silently reuse an older feed.
+After fixing a download failure, re-run the download before the next Watch
+schedule.
+
 ## Deploy
 
 Requires the `lukach` CDK bootstrap and the shared ARM64 Python 3.15 layer
@@ -191,7 +238,7 @@ and `archive_key`; download time includes cache upload on a miss or S3 retrieval
 on a hit. If any feed fails, the invocation reports an error listing failed
 feeds; individual successes and failure details are in the logs.
 Lambda's REPORT includes peak memory. Logs are retained for one week; no alarms
-are configured. Do not enable the daily schedule until all four feeds succeed.
+are configured. Do not enable the daily schedule until all six feeds succeed.
 
 ```bash
 cdk deploy IocStack --profile ioc --require-approval never \
@@ -199,8 +246,8 @@ cdk deploy IocStack --profile ioc --require-approval never \
 ```
 
 EventBridge Scheduler invokes daily at **01:00 Europe/Berlin** (CET in winter,
-CEST in summer), with no flexible window or automatic retries. Lambda also has
-asynchronous retries disabled and reserved concurrency one.
+CEST in summer), with no flexible window or automatic retries. The download
+Lambda also has asynchronous retries disabled and reserved concurrency one.
 
 ### GitHub Actions
 
@@ -257,7 +304,7 @@ Cognito browser login. Existing sessions in other applications may remain active
 until they expire or are separately revoked, as noted on the signed-out page.
 Authenticated requests validate the ID token and check the access-token
 session with Cognito. Session cookies use `Secure`, `HttpOnly`, and
-`SameSite=Lax`; search and sign-out POSTs also check the request origin.
+`SameSite=Lax`; search, Watch and sign-out POSTs also check the request origin.
 
 The function URL is protected by `AWS_IAM`. CloudFront distribution `EEMH064LJA6JG` is permitted to
 invoke it; the distribution account ID is read from the SSM parameter

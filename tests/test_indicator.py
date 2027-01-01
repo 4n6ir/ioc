@@ -311,6 +311,45 @@ def test_only_same_origin_authenticated_submit_can_start_search(auth, saved_s3):
     saved_s3.client.put_object.assert_not_called()
 
 
+def test_watch_routes_use_session_identity_and_enforce_origin(auth, monkeypatch):
+    claims_token = auth.token(email="user@example.com")
+    cookies = [f"__Host-id={claims_token}", "__Host-access=valid"]
+    client = Mock()
+    add = Mock()
+    monkeypatch.setattr(indicator_app.boto3, "client", lambda service: client)
+    monkeypatch.setattr(indicator_app.watch, "add", add)
+    denied = indicator_app.handler(
+        event("/watch/add/example.com", "POST", cookies, headers={"origin": "https://evil.example"}), None,
+    )
+    assert denied["statusCode"] == 403
+    add.assert_not_called()
+    accepted = indicator_app.handler(
+        event("/watch/add/EXAMPLE.com", "POST", cookies, headers={"origin": indicator_app.ORIGIN}), None,
+    )
+    assert accepted["statusCode"] == 200
+    assert add.call_args.args[1]["sub"] == "user-1"
+    assert add.call_args.args[1]["email"] == "user@example.com"
+    assert add.call_args.args[2] == "example.com"
+    assert indicator_app.handler(event("/watch", cookies=[]), None)["statusCode"] == 401
+
+
+def test_watch_listing_and_results_are_scoped_to_session(auth, monkeypatch):
+    cookies = [f"__Host-id={auth.token(email='user@example.com')}", "__Host-access=valid"]
+    client = Mock()
+    query = Mock(return_value=iter([{"domain": {"S": "example.com"}}]))
+    lookup = Mock(return_value=None)
+    monkeypatch.setattr(indicator_app.boto3, "client", lambda service: client)
+    monkeypatch.setattr(indicator_app.watch, "query", query)
+    monkeypatch.setattr(indicator_app.watch, "get_watch", lookup)
+    listing = indicator_app.handler(event("/watch", cookies=cookies), None)
+    assert json.loads(listing["body"]) == {"domains": ["example.com"]}
+    owner = indicator_app.watch.owner_key({"sub": "user-1"})
+    assert query.call_args.kwargs["prefix"] == owner + "#"
+    missing = indicator_app.handler(event("/watch/results/example.com", cookies=cookies), None)
+    assert missing["statusCode"] == 404
+    assert lookup.call_args.args[1] == f"{owner}#example.com"
+
+
 @pytest.mark.parametrize("replacement", [False, True])
 def test_pending_search_blocks_duplicate_and_feed_cleanup_prevents_publish(auth, saved_s3, replacement):
     nested = []

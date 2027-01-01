@@ -69,14 +69,17 @@ class IocStack(Stack):
                 "BUCKET": bucket.bucket_name, "SECRET": secret.secret_arn,
             },
         )
-        for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware"):
+        for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware", "dailyupdate", "dailyremove"):
             bucket.grant_put(downloader, f"{feed}.duckdb")
+        bucket.grant_put(downloader, "daily/manifest.json")
+        bucket.grant_delete(downloader, "daily/manifest.json")
+        for feed in ("dailyupdate", "dailyremove"):
+            bucket.grant_read(downloader, f"{feed}.duckdb")
         bucket.grant_put(downloader, "downloads/*")
         bucket.grant_read(downloader, "downloads/*")
         bucket.grant_read(downloader, "temporary/*")
         bucket.grant_delete(downloader, "temporary/*")
         secret.grant_read(downloader)
-        Indicator(self, "Indicator", bucket=bucket, packages=packages)
         state = CfnParameter(
             self, "ScheduleState",
             type="String",
@@ -89,10 +92,12 @@ class IocStack(Stack):
             assumed_by=iam.ServicePrincipal("scheduler.amazonaws.com"),
         )
         downloader.grant_invoke(role)
+        indicator = Indicator(self, "Indicator", bucket=bucket, packages=packages)
+        indicator.function.grant_invoke(role)
         scheduler.CfnSchedule(
             self, "Schedule",
             name="ioc-download",
-            description="Downloads the four Domains Monitor feeds daily",
+            description="Downloads the Domains Monitor feeds daily",
             schedule_expression="cron(0 1 * * ? *)",
             schedule_expression_timezone="Europe/Berlin",
             flexible_time_window=scheduler.CfnSchedule.FlexibleTimeWindowProperty(mode="OFF"),
@@ -101,6 +106,24 @@ class IocStack(Stack):
                 arn=downloader.function_arn,
                 role_arn=role.role_arn,
                 input="{}",
+                retry_policy=scheduler.CfnSchedule.RetryPolicyProperty(
+                    maximum_retry_attempts=0,
+                    maximum_event_age_in_seconds=3600,
+                ),
+            ),
+        )
+        scheduler.CfnSchedule(
+            self, "WatchSchedule",
+            name="ioc-watch",
+            description="Queues daily domain watch searches",
+            schedule_expression="cron(0 2 * * ? *)",
+            schedule_expression_timezone="Europe/Berlin",
+            flexible_time_window=scheduler.CfnSchedule.FlexibleTimeWindowProperty(mode="OFF"),
+            state=state.value_as_string,
+            target=scheduler.CfnSchedule.TargetProperty(
+                arn=indicator.function.function_arn,
+                role_arn=role.role_arn,
+                input='{"action":"monitor"}',
                 retry_policy=scheduler.CfnSchedule.RetryPolicyProperty(
                     maximum_retry_attempts=0,
                     maximum_event_age_in_seconds=3600,

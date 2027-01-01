@@ -52,6 +52,33 @@ def test_search_merges_feeds_and_classifies_matches(tmp_path):
     assert result["feeds"]["full"]["row_count"] == 5
 
 
+def test_daily_search_uses_only_daily_feeds_and_flags(tmp_path):
+    for feed, domains in {
+        "dailyupdate": ["lukach.com", "newlukach.net", "lukcah.org"],
+        "dailyremove": ["lukach.com", "oldlukach.net"],
+    }.items():
+        with duckdb.connect(str(tmp_path / f"{feed}.duckdb")) as connection:
+            connection.execute("CREATE TABLE dns (sld VARCHAR, tld VARCHAR)")
+            for domain in domains:
+                connection.execute("INSERT INTO dns VALUES (?, ?)", domain.rsplit(".", 1))
+            connection.execute("""
+                CREATE TABLE metadata AS
+                SELECT ? AS feed, 'Domains Monitor' AS source,
+                       '2026-12-27T00:00:00+00:00' AS last_updated,
+                       1 AS source_count, ? AS row_count
+            """, [feed, len(domains)])
+    result = search.search("lukach.io", str(tmp_path), None, str(tmp_path), search.DAILY_FEEDS)
+    exact = result["matches"]["sld_exact"]["matches"]
+    assert exact[0]["domain"] == "lukach.com"
+    assert exact[0]["new"] and exact[0]["expired"] and not exact[0]["malware"]
+    assert {item["domain"]: (item["new"], item["expired"])
+            for item in result["matches"]["sld_contains"]["matches"]} == {
+        "newlukach.net": (True, False), "oldlukach.net": (False, True),
+    }
+    assert any(item["permutation"] == "lukcah" for item in result["matches"]["permutations"]["transposition"])
+    assert set(result["feeds"]) == set(search.DAILY_FEEDS)
+
+
 def test_short_names_only_match_entire_label(tmp_path):
     databases(tmp_path, {"full": ["abc.com", "x.abc.com", "zabc.com", "acb.org"]})
     result = search.search("abc.com", str(tmp_path), None, str(tmp_path))

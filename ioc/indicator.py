@@ -4,12 +4,16 @@ from aws_cdk import (
     ArnFormat,
     CfnOutput,
     Duration,
+    RemovalPolicy,
     Size,
     Stack,
     aws_iam as iam,
+    aws_dynamodb as dynamodb,
     aws_lambda as lambda_,
+    aws_lambda_event_sources as event_sources,
     aws_logs as logs,
     aws_s3 as s3,
+    aws_sqs as sqs,
     aws_ssm as ssm,
 )
 from constructs import Construct
@@ -79,6 +83,37 @@ class Indicator(Construct):
         for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware"):
             bucket.grant_read(role, f"{feed}.duckdb")
         bucket.grant_read_write(role, "temporary/*")
+        for feed in ("dailyupdate", "dailyremove"):
+            bucket.grant_read(role, f"{feed}.duckdb")
+        bucket.grant_read(role, "daily/manifest.json")
+        bucket.grant_read_write(role, "watch/*")
+        table = dynamodb.Table(
+            self, "WatchTable", table_name="ioc-watch",
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="sk", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            removal_policy=RemovalPolicy.RETAIN,
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+                point_in_time_recovery_enabled=True,
+            ),
+        )
+        role.add_to_policy(iam.PolicyStatement(
+            actions=["dynamodb:Query", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:UpdateItem"],
+            resources=[table.table_arn],
+        ))
+        dead_letters = sqs.Queue(self, "WatchDeadLetters", retention_period=Duration.days(14))
+        queue = sqs.Queue(
+            self, "WatchQueue", visibility_timeout=Duration.minutes(12),
+            retention_period=Duration.days(14),
+            dead_letter_queue=sqs.DeadLetterQueue(queue=dead_letters, max_receive_count=3),
+        )
+        queue.grant_send_messages(role)
+        notify_account = ssm.StringParameter.value_for_string_parameter(stack, "/account/notify")
+        gateway_arn = stack.format_arn(
+            service="lambda", region="us-east-2", account=notify_account,
+            resource="function", resource_name="gateway", arn_format=ArnFormat.COLON_RESOURCE_NAME,
+        )
+        role.add_to_policy(iam.PolicyStatement(actions=["lambda:InvokeFunction"], resources=[gateway_arn]))
 
         function = lambda_.Function(
             self, "Function",
@@ -98,8 +133,13 @@ class Indicator(Construct):
                 "COGNITO_ACCOUNT": cognito_account,
                 "BUCKET": bucket.bucket_name,
                 "TLD_TABLE": tld_table_arn,
+                "WATCH_TABLE": table.table_name,
+                "WATCH_QUEUE": queue.queue_url,
+                "NOTIFY_GATEWAY": gateway_arn,
             },
         )
+        function.add_event_source(event_sources.SqsEventSource(queue, batch_size=1, max_concurrency=2))
+        self.function = function
         domains_account = ssm.StringParameter.value_for_string_parameter(stack, "/account/domains")
         distribution_arn = stack.format_arn(
             service="cloudfront", region="", account=domains_account,

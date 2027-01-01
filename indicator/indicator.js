@@ -17,6 +17,7 @@ let domains = new Set();
 let ready = false;
 let busy = false;
 let viewing = 0;
+let currentView = "research";
 
 function domainValue() {
     return input.value.trim().toLowerCase().replace(/\.+$/, "");
@@ -216,8 +217,8 @@ async function refreshDomains() {
         tlds = new Set(valid.tlds);
         ready = true;
         renderDomains();
-        if (!domains.has(resultDomain.textContent)) {
-            viewing++;
+        if (currentView === "research" && !domains.has(resultDomain.textContent)) {
+            const current = ++viewing;
             result.hidden = true;
         }
         status.textContent = domains.size ? `${domains.size} saved domains.` : "No saved domains yet.";
@@ -249,7 +250,7 @@ form.addEventListener("submit", async event => {
         });
         domains.add(domain);
         renderDomains();
-        renderResult(domain, payload);
+        if (current === viewing && currentView === "research") renderResult(domain, payload);
         status.textContent = `Saved ${domain}.`;
     } catch (failure) {
         status.textContent = "";
@@ -265,3 +266,156 @@ form.addEventListener("submit", async event => {
 input.addEventListener("input", validate);
 refresh.addEventListener("click", refreshDomains);
 refreshDomains();
+
+const researchView = document.getElementById("research-view");
+const watchView = document.getElementById("watch-view");
+const researchButton = document.getElementById("research-view-button");
+const watchButton = document.getElementById("watch-view-button");
+const watchForm = document.getElementById("watch-form");
+const watchInput = document.getElementById("watch-domain");
+const watchSubmit = document.getElementById("watch-submit");
+const watchList = document.getElementById("watched-domains");
+const watchStatus = document.getElementById("watch-status");
+const watchError = document.getElementById("watch-error");
+let watchedDomains = new Set();
+let watchReady = false;
+let watchBusy = false;
+
+function validateWatch() {
+    const domain = watchInput.value.trim().toLowerCase().replace(/\.+$/, "");
+    const labels = domain.split(".");
+    const labelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+    let message = "";
+    if (!domain || labels.length !== 2 || !labels.every(label => labelPattern.test(label))) {
+        message = "Enter a domain with two valid ASCII or punycode labels, such as 4n6ir.com.";
+    } else if (!tlds.has(labels[1])) {
+        message = "The domain must end in a valid TLD.";
+    } else if (watchedDomains.has(domain)) {
+        message = "You are already watching this domain.";
+    }
+    watchInput.setCustomValidity(message);
+    watchSubmit.disabled = !watchReady || watchBusy || Boolean(message);
+    document.getElementById("watch-hint").textContent = domain && message ? message :
+        "Enter a domain with a valid TLD to receive daily alerts.";
+    return domain;
+}
+
+async function showWatch(domain) {
+    const current = ++viewing;
+    watchError.textContent = "";
+    watchStatus.textContent = `Loading ${domain}...`;
+    result.hidden = true;
+    try {
+        const payload = await request(`/watch/results/${encodeURIComponent(domain)}`);
+        if (current !== viewing) return;
+        renderResult(domain, payload);
+        watchStatus.textContent = `Viewing ${domain}.`;
+    } catch (failure) {
+        if (current === viewing) {
+            watchStatus.textContent = "";
+            watchError.textContent = failure.message;
+        }
+    }
+}
+
+function renderWatches() {
+    watchList.replaceChildren();
+    for (const domain of [...watchedDomains].sort()) {
+        const row = document.createElement("li");
+        const link = element("a", "domain-link", domain);
+        link.href = `/watch/results/${encodeURIComponent(domain)}`;
+        link.addEventListener("click", event => {
+            event.preventDefault();
+            showWatch(domain);
+        });
+        const remove = element("button", "action", "Delete");
+        remove.type = "button";
+        remove.setAttribute("aria-label", `Delete watch for ${domain}`);
+        remove.addEventListener("click", async () => {
+            if (watchBusy) return;
+            watchBusy = true;
+            remove.disabled = true;
+            validateWatch();
+            watchError.textContent = "";
+            try {
+                await request(`/watch/delete/${encodeURIComponent(domain)}`, {
+                    method: "POST",
+                    headers: {"x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+                });
+                watchedDomains.delete(domain);
+                if (currentView === "watch" && resultDomain.textContent === domain) {
+                    viewing++;
+                    result.hidden = true;
+                }
+                renderWatches();
+                watchStatus.textContent = `Removed ${domain}.`;
+            } catch (failure) {
+                remove.disabled = false;
+                watchError.textContent = failure.message;
+            } finally {
+                watchBusy = false;
+                validateWatch();
+            }
+        });
+        row.append(link, remove);
+        watchList.append(row);
+    }
+}
+
+async function refreshWatches() {
+    watchReady = false;
+    validateWatch();
+    watchError.textContent = "";
+    watchStatus.textContent = "Loading watched domains...";
+    try {
+        const [saved, valid] = await Promise.all([request("/watch"), request("/tlds")]);
+        watchedDomains = new Set(saved.domains);
+        tlds = new Set(valid.tlds);
+        watchReady = true;
+        renderWatches();
+        watchStatus.textContent = watchedDomains.size ? `${watchedDomains.size} watched domains.` : "No watched domains yet.";
+    } catch (failure) {
+        watchStatus.textContent = "";
+        watchError.textContent = failure.message;
+    } finally {
+        validateWatch();
+    }
+}
+
+function switchView(watching) {
+    viewing++;
+    currentView = watching ? "watch" : "research";
+    result.hidden = true;
+    researchView.hidden = watching;
+    watchView.hidden = !watching;
+    researchButton.setAttribute("aria-pressed", String(!watching));
+    watchButton.setAttribute("aria-pressed", String(watching));
+    if (watching) refreshWatches();
+}
+
+watchForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const domain = validateWatch();
+    if (event.submitter !== watchSubmit || watchSubmit.disabled || !watchInput.reportValidity()) return;
+    watchBusy = true;
+    validateWatch();
+    watchError.textContent = "";
+    try {
+        await request(`/watch/add/${encodeURIComponent(domain)}`, {
+            method: "POST",
+            headers: {"x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        });
+        watchedDomains.add(domain);
+        watchInput.value = "";
+        renderWatches();
+        watchStatus.textContent = `Watching ${domain}.`;
+    } catch (failure) {
+        watchError.textContent = failure.message;
+    } finally {
+        watchBusy = false;
+        validateWatch();
+    }
+});
+watchInput.addEventListener("input", validateWatch);
+researchButton.addEventListener("click", () => switchView(false));
+watchButton.addEventListener("click", () => switchView(true));

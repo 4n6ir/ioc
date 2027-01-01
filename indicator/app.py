@@ -23,8 +23,10 @@ from cryptography.fernet import Fernet, InvalidToken as InvalidCookie
 
 if __package__:
     from . import indicator as search
+    from . import watch
 else:
     import indicator as search
+    import watch
 
 
 LOG = logging.getLogger(__name__)
@@ -53,6 +55,8 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #267c
 .search-controls{display:flex;gap:8px;align-items:center}.search-controls input{min-width:0;width:100%;flex:1;border:1px solid #b9c5cc;border-radius:6px;padding:10px 12px;color:#393939;background:#fff;font-size:16px;min-height:44px}
 .action{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #b9c5cc;border-radius:6px;background:#f8fafb;color:#267cb9;padding:10px;min-width:44px;min-height:44px;cursor:pointer}
 .action:hover{background:#eef4f7}.action.primary{background:#267cb9;border-color:#267cb9;color:#fff}.action:disabled{opacity:.45;cursor:not-allowed}
+.views{display:flex;gap:8px;margin:0 0 20px}.views button[aria-pressed="true"]{background:#267cb9;border-color:#267cb9;color:#fff}
+.saved-list .domain-link{flex:1}
 .icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 .hint{font-size:13px;margin:8px 0 16px}.status{margin:0 0 16px;overflow-wrap:anywhere}.status:empty{display:none}
 .saved-list{list-style:none;margin:0 0 20px;padding:0;border-top:1px solid #e5e5e5}.saved-list li{display:flex;align-items:center;gap:8px;border-bottom:1px solid #e5e5e5;padding:4px 0}
@@ -137,7 +141,11 @@ def indicator_page(claims=None):
     account = f"<span>{html.escape(email)}</span>" if isinstance(email, str) else ""
     if claims is not None:
         account += '<button class="signout" id="logout" type="button">Sign out</button>'
-        content = """<form id="search-form" class="search-form">
+        content = """<nav class="views" aria-label="Indicator views">
+<button id="research-view-button" class="action" type="button" aria-pressed="true" aria-controls="research-view">Research</button>
+<button id="watch-view-button" class="action" type="button" aria-pressed="false" aria-controls="watch-view">Watch</button>
+</nav><section id="research-view">
+<form id="search-form" class="search-form">
 <label for="domain">Domain</label><div class="search-controls">
 <input id="domain" name="domain" type="text" placeholder="4n6ir.com" required maxlength="253"
 autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" aria-describedby="domain-hint">
@@ -149,6 +157,16 @@ autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" aria
 </form><p id="status" class="status" role="status" aria-live="polite"></p>
 <p id="error" class="status" role="alert"></p>
 <ul id="saved-domains" class="saved-list" aria-label="Saved domains"></ul>
+</section><section id="watch-view" hidden>
+<form id="watch-form" class="search-form">
+<label for="watch-domain">Domain</label><div class="search-controls">
+<input id="watch-domain" name="domain" type="text" placeholder="4n6ir.com" required maxlength="253"
+autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" aria-describedby="watch-hint">
+<button id="watch-submit" class="action primary" type="submit" disabled>Add</button></div>
+<p id="watch-hint" class="hint">Enter a domain with a valid TLD to receive daily alerts.</p>
+</form><p id="watch-status" class="status" role="status" aria-live="polite"></p>
+<p id="watch-error" class="status" role="alert"></p>
+<ul id="watched-domains" class="saved-list" aria-label="Watched domains"></ul></section>
 <section id="result" class="result" aria-label="Saved search result" hidden>
 <h3 id="result-domain"></h3><p id="result-meta" class="result-meta"></p>
 <div class="match-legend" aria-label="Match highlights"><span class="match-exact">Full SLD text</span>
@@ -409,7 +427,7 @@ def json_response(status, payload, cookies=()):
 
 
 def is_data_path(path):
-    return path in ("/tlds", "/temporary") or path.startswith(("/dns/", "/results/"))
+    return path in ("/tlds", "/temporary", "/watch") or path.startswith(("/dns/", "/results/", "/watch/"))
 
 
 def result_response(body, domain, cookies=(), download=False):
@@ -539,11 +557,64 @@ def search_request(event, context, cookies):
         return json_response(503, {"error": "Search is temporarily unavailable."}, cookies)
 
 
+def watch_request(event, claims, cookies):
+    path = event["rawPath"]
+    method = event["requestContext"]["http"]["method"]
+    try:
+        client = boto3.client("dynamodb")
+        if path == "/watch":
+            if method != "GET":
+                return json_response(405, {"error": "Method not allowed."}, cookies)
+            items = watch.query(client, prefix=watch.owner_key(claims) + "#")
+            return json_response(200, {"domains": sorted(item["domain"]["S"] for item in items)}, cookies)
+        if path.startswith("/watch/results/"):
+            if method != "GET":
+                return json_response(405, {"error": "Method not allowed."}, cookies)
+            domain = search.input_domain({"domain": unquote(path[len("/watch/results/"):])})
+            item = watch.get_watch(client, watch.sort_key(watch.owner_key(claims), domain))
+            if not item or "result_key" not in item:
+                return json_response(404, {"error": "No daily result is available for this watch yet."}, cookies)
+            stored = boto3.client("s3").get_object(Bucket=os.environ["BUCKET"], Key=item["result_key"]["S"])
+            with stored["Body"] as stream:
+                body = stream.read(5 * 1024 * 1024 + 1)
+            if len(body) > 5 * 1024 * 1024:
+                return json_response(413, {"error": "Watch result is too large."}, cookies)
+            return result_response(body.decode("utf-8"), domain, cookies)
+        if method != "POST":
+            return json_response(405, {"error": "Method not allowed."}, cookies)
+        headers = event.get("headers") or {}
+        origin, referer = headers.get("origin"), headers.get("referer", "")
+        if origin != ORIGIN and not (origin is None and referer.startswith(ORIGIN + "/")):
+            return json_response(403, {"error": "Invalid watch request."}, cookies)
+        if event.get("body"):
+            return json_response(400, {"error": "Watch requests must have an empty body."}, cookies)
+        if path.startswith("/watch/add/"):
+            domain = search.input_domain({"domain": unquote(path[len("/watch/add/"):])})
+            watch.add(client, claims, domain)
+        elif path.startswith("/watch/delete/"):
+            domain = search.input_domain({"domain": unquote(path[len("/watch/delete/"):])})
+            watch.remove(client, boto3.client("s3"), claims, domain)
+        else:
+            return json_response(404, {"error": "Not found."}, cookies)
+        return json_response(200, {"domain": domain}, cookies)
+    except search.InvalidDomain as error:
+        return json_response(400, {"error": str(error)}, cookies)
+    except watch.WatchConflict as error:
+        return json_response(409, {"error": str(error)}, cookies)
+    except watch.MissingEmail as error:
+        return json_response(400, {"error": str(error)}, cookies)
+    except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError):
+        LOG.exception("Watch request failed")
+        return json_response(503, {"error": "Watch is temporarily unavailable."}, cookies)
+
+
 def handle(event, context):
     method = event.get("requestContext", {}).get("http", {}).get("method")
     path = event.get("rawPath", "")
     data_request = is_data_path(path)
-    if method not in ("GET", "POST") or (method == "POST" and path != "/logout" and not path.startswith("/dns/")):
+    if method not in ("GET", "POST") or (
+        method == "POST" and path != "/logout" and not path.startswith(("/dns/", "/watch/"))
+    ):
         return response(405, "Method not allowed")
     cookies = request_cookies(event)
     if path == "/signed-out" and method == "GET":
@@ -630,6 +701,8 @@ def handle(event, context):
             return json_response(403, {"error": "Your account does not have Indicator access."}, clear_cookies())
         return response(403, "Your account does not have Indicator access.", cookies=clear_cookies())
     if data_request:
+        if path == "/watch" or path.startswith("/watch/"):
+            return watch_request(event, claims, updated)
         return search_request(event, context, updated)
     if path != "/":
         return response(404, "Not found", cookies=updated)
@@ -637,6 +710,12 @@ def handle(event, context):
 
 
 def handler(event, context):
+    if event.get("action") == "monitor":
+        return watch.enqueue()
+    if event.get("Records") and all(record.get("eventSource") == "aws:sqs" for record in event["Records"]):
+        for record in event["Records"]:
+            watch.process(record, context)
+        return
     try:
         return handle(event, context)
     except InvalidRequest:

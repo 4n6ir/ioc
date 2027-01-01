@@ -16,6 +16,7 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 FEEDS = ("full", "quarterlyupdate", "quarterlyremove", "malware")
+DAILY_FEEDS = ("dailyupdate", "dailyremove")
 TEMP_PREFIX = "ioc-local-"
 RESERVE_BYTES = 512 * 1024 * 1024
 TRANSFER_CONFIG = TransferConfig(max_concurrency=4)
@@ -131,7 +132,7 @@ def record_match(section, entry, limited=True):
         section["matches_omitted"] = True
 
 
-def search(domain, directory, context, working_directory):
+def search(domain, directory, context, working_directory, feeds=FEEDS):
     sld = domain.split(".")[0]
     strategies = permutations(sld)
     terms = sorted({term for values in strategies.values() for term in values})
@@ -163,7 +164,7 @@ def search(domain, directory, context, working_directory):
             timer.daemon = True
             timer.start()
 
-        for index, feed in enumerate(FEEDS):
+        for index, feed in enumerate(feeds):
             check_time(context)
             start = time.perf_counter()
             path = os.path.join(directory, f"{feed}.duckdb").replace("'", "''")
@@ -195,8 +196,8 @@ def search(domain, directory, context, working_directory):
         start = time.perf_counter()
         cursor = connection.execute("""
             SELECT sld, tld,
-                   bool_or(feed = 'quarterlyupdate'),
-                   bool_or(feed = 'quarterlyremove'),
+                   bool_or(feed IN ('quarterlyupdate', 'dailyupdate')),
+                   bool_or(feed IN ('quarterlyremove', 'dailyremove')),
                    bool_or(feed = 'malware')
             FROM candidates GROUP BY sld, tld
         """)
@@ -244,7 +245,7 @@ def search(domain, directory, context, working_directory):
             },
         },
         "omitted_permutation_count": sum(section["matches_omitted"] for section in matches.values()),
-        "last_updated": metadata["full"]["last_updated"],
+        "last_updated": metadata[feeds[0]]["last_updated"],
         "source_count": 1,
         "feeds": metadata,
         "timings": {"search_seconds": timings},
@@ -297,7 +298,7 @@ def cached_database(s3, bucket, feed, cache, working_directory, context):
     return seconds, False
 
 
-def run(value, context):
+def run(value, context, feeds=FEEDS, expected_etags=None):
     domain = input_domain({"domain": value})
     check_time(context)
     validate_tld(domain)
@@ -315,11 +316,19 @@ def run(value, context):
     with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as directory:
         copies = {}
         cache_hits = {}
-        for feed in FEEDS:
+        for feed in feeds:
+            if expected_etags is not None:
+                metadata = s3.head_object(Bucket=bucket, Key=f"{feed}.duckdb")
+                if metadata["ETag"] != expected_etags[feed]:
+                    raise RuntimeError(f"{feed}.duckdb does not match the download run")
             copies[feed], cache_hits[feed] = cached_database(
                 s3, bucket, feed, cache, directory, context,
             )
-        payload = search(domain, str(cache), context, directory)
+            if expected_etags is not None:
+                metadata = s3.head_object(Bucket=bucket, Key=f"{feed}.duckdb")
+                if metadata["ETag"] != expected_etags[feed]:
+                    raise RuntimeError(f"{feed}.duckdb changed during the download run")
+        payload = search(domain, str(cache), context, directory, feeds)
         payload["timings"]["copy_seconds"] = copies
         payload["timings"]["cache_hits"] = cache_hits
         check_time(context)

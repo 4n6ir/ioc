@@ -70,7 +70,7 @@ def test_http_error_does_not_expose_key(tmp_path, monkeypatch):
     assert caught.value.__suppress_context__
 
 
-@pytest.mark.parametrize("feed", ["full", "quarterlyupdate", "quarterlyremove", "malware"])
+@pytest.mark.parametrize("feed", download.FEEDS)
 def test_download_requests_feed_zip(tmp_path, monkeypatch, feed):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
@@ -114,9 +114,14 @@ def test_handler_publishes_only_completed_databases(monkeypatch, failure, caplog
     secrets.get_secret_value.return_value = {"SecretString": '{"key":"test-key"}'}
     s3 = Mock()
     s3.get_paginator.return_value.paginate.return_value = []
-    s3.head_object.side_effect = ClientError(
-        {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject",
-    )
+    def head(Bucket, Key):
+        if Key.startswith("downloads/"):
+            raise ClientError(
+                {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject",
+            )
+        return {"ETag": f'"{Key}"'}
+
+    s3.head_object.side_effect = head
     monkeypatch.setattr(download.boto3, "client",
                         lambda service: secrets if service == "secretsmanager" else s3)
 
@@ -146,7 +151,10 @@ def test_handler_publishes_only_completed_databases(monkeypatch, failure, caplog
     s3.upload_file.side_effect = upload
     if failure is None:
         result = download.handler({}, None)
-        assert list(result) == ["full", "quarterlyupdate", "quarterlyremove", "malware"]
+        assert list(result) == list(download.FEEDS)
+        manifest = s3.put_object.call_args.kwargs
+        assert manifest["Key"] == download.MANIFEST_KEY
+        assert all(feed.encode() in manifest["Body"] for feed in download.DAILY_FEEDS)
         for stats in result.values():
             assert stats["rows"] == 1
             assert stats["database_bytes"] > 0
@@ -158,21 +166,20 @@ def test_handler_publishes_only_completed_databases(monkeypatch, failure, caplog
             download.handler({}, None)
         assert published["quarterlyupdate.duckdb"] == "previous complete database"
         assert ("No valid domains" if failure == "build" else "upload failed") in caplog.text
-    assert [call.args[3] for call in internet.call_args_list] == [
-        "full", "quarterlyupdate", "quarterlyremove", "malware",
-    ]
-    assert set(published) == {
-        "full.duckdb", "quarterlyupdate.duckdb", "quarterlyremove.duckdb", "malware.duckdb",
-    }
-    assert s3.upload_file.call_count == 8 - (failure == "build")
+    assert [call.args[3] for call in internet.call_args_list] == list(download.FEEDS)
+    assert set(published) == {f"{feed}.duckdb" for feed in download.FEEDS}
+    assert s3.upload_file.call_count == 12 - (failure == "build")
     if failure is not None:
         s3.get_paginator.assert_not_called()
+        s3.put_object.assert_not_called()
+    s3.delete_object.assert_called_once_with(Bucket="test-bucket", Key=download.MANIFEST_KEY)
 
 
 @pytest.mark.parametrize("delete_error", [False, True])
-def test_temporary_cleanup_is_last_after_all_feeds_publish(monkeypatch, delete_error):
+def test_temporary_cleanup_precedes_manifest(monkeypatch, delete_error):
     monkeypatch.setenv("BUCKET", "test-bucket")
     s3 = Mock()
+    s3.head_object.return_value = {"ETag": '"etag"'}
     order = []
     monkeypatch.setattr(download.boto3, "client", lambda service: s3)
 
@@ -194,21 +201,45 @@ def test_temporary_cleanup_is_last_after_all_feeds_publish(monkeypatch, delete_e
         assert all(item["Key"].startswith("temporary/") for item in Delete["Objects"])
         return {"Errors": [{"Key": "temporary/last.com.json", "Code": "AccessDenied"}]} if delete_error else {}
 
+    def publish(**kwargs):
+        assert order[-1] == "cleanup"
+        assert kwargs["Key"] == download.MANIFEST_KEY
+
     monkeypatch.setattr(download, "process_feed", process)
     s3.get_paginator.return_value.paginate.side_effect = pages
     s3.delete_objects.side_effect = delete
+    s3.put_object.side_effect = publish
     if delete_error:
         with pytest.raises(RuntimeError, match="Temporary result cleanup failed"):
             download.handler({}, None)
+        s3.put_object.assert_not_called()
     else:
         assert list(download.handler({}, None)) == list(download.FEEDS)
         assert [len(call.kwargs["Delete"]["Objects"]) for call in s3.delete_objects.call_args_list] == [1000, 1]
-    assert order[:4] == list(download.FEEDS)
-    assert all(item == "cleanup" for item in order[4:])
+    assert order[:len(download.FEEDS)] == list(download.FEEDS)
+    assert all(item == "cleanup" for item in order[len(download.FEEDS):])
+
+
+def test_daily_feed_failure_never_publishes_manifest(monkeypatch):
+    monkeypatch.setenv("BUCKET", "test-bucket")
+    s3 = Mock()
+    monkeypatch.setattr(download.boto3, "client", lambda service: s3)
+
+    def process(client, feed, context):
+        if feed == "dailyremove":
+            raise RuntimeError("daily feed unavailable")
+        return {"rows": 1}
+
+    monkeypatch.setattr(download, "process_feed", process)
+    with pytest.raises(RuntimeError, match="dailyremove"):
+        download.handler({}, None)
+    s3.delete_object.assert_called_once_with(Bucket="test-bucket", Key=download.MANIFEST_KEY)
+    s3.put_object.assert_not_called()
 
 
 def test_handler_reports_all_failures_after_trying_every_feed(monkeypatch):
     attempted = []
+    monkeypatch.setenv("BUCKET", "test-bucket")
 
     def process(s3, feed, context):
         attempted.append(feed)
@@ -220,7 +251,7 @@ def test_handler_reports_all_failures_after_trying_every_feed(monkeypatch):
     monkeypatch.setattr(download, "process_feed", process)
     with pytest.raises(RuntimeError, match="Failed feeds: full, quarterlyremove"):
         download.handler({}, None)
-    assert attempted == ["full", "quarterlyupdate", "quarterlyremove", "malware"]
+    assert attempted == list(download.FEEDS)
 
 
 def test_preserves_source_order_across_batches(tmp_path):

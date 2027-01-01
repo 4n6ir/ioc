@@ -22,6 +22,26 @@ def test_download_resources():
         "State": {"Ref": "ScheduleState"},
         "Target": {"RetryPolicy": {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 3600}},
     })
+    template.resource_count_is("AWS::StepFunctions::StateMachine", 0)
+    template.resource_count_is("AWS::Scheduler::Schedule", 2)
+    template.has_resource_properties("AWS::Scheduler::Schedule", {
+        "Name": "ioc-watch",
+        "ScheduleExpression": "cron(0 2 * * ? *)",
+        "ScheduleExpressionTimezone": "Europe/Berlin",
+        "State": {"Ref": "ScheduleState"},
+        "Target": {"Input": '{"action":"monitor"}',
+                   "RetryPolicy": {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 3600}},
+    })
+    template.has_resource_properties("AWS::DynamoDB::Table", {
+        "TableName": "ioc-watch",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+    })
+    template.has_resource_properties("AWS::Lambda::EventSourceMapping", {
+        "BatchSize": 1, "ScalingConfig": {"MaximumConcurrency": 2},
+    })
     template.has_resource_properties("AWS::SecretsManager::Secret", {"SecretString": "{}"})
     layers = template.find_resources("AWS::Lambda::LayerVersion")
     assert layers
@@ -48,12 +68,17 @@ def test_download_resources():
         and "table/tld" in str(statement.get("Resource"))
         for statement in statements
     )
-    for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware"):
+    for feed in ("full", "quarterlyupdate", "quarterlyremove", "malware", "dailyupdate", "dailyremove"):
         assert any(
             "s3:PutObject" in statement.get("Action", [])
             and f"/{feed}.duckdb" in str(statement.get("Resource"))
             for statement in statements
         )
+    watch_permissions = [statement for statement in statements
+                         if "dynamodb:Query" in statement.get("Action", [])]
+    assert watch_permissions
+    assert all("dynamodb:Scan" not in statement["Action"] for statement in watch_permissions)
+    assert any(value.get("Default") == "/account/notify" for value in parameters.values())
     template.has_resource_properties("AWS::S3::Bucket", {
         "LifecycleConfiguration": {
             "Rules": [
