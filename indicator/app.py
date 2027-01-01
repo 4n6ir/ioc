@@ -579,7 +579,8 @@ def watch_request(event, claims, cookies):
                 body = stream.read(5 * 1024 * 1024 + 1)
             if len(body) > 5 * 1024 * 1024:
                 return json_response(413, {"error": "Watch result is too large."}, cookies)
-            return result_response(body.decode("utf-8"), domain, cookies)
+            query = parse_qs(event.get("rawQueryString", ""), max_num_fields=20)
+            return result_response(body.decode("utf-8"), domain, cookies, query.get("download") == ["1"])
         if method != "POST":
             return json_response(405, {"error": "Method not allowed."}, cookies)
         headers = event.get("headers") or {}

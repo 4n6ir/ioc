@@ -173,24 +173,28 @@ async function showDomain(domain) {
     }
 }
 
+function downloadLink(domain, resultPath) {
+    const download = document.createElement("a");
+    download.className = "download";
+    download.href = `${resultPath}/${encodeURIComponent(domain)}?download=1`;
+    download.download = `${domain}.json`;
+    download.title = `Download ${domain}.json`;
+    download.setAttribute("aria-label", download.title);
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4");
+    svg.append(path);
+    download.append(svg);
+    return download;
+}
+
 function renderDomains() {
     list.replaceChildren();
     for (const domain of [...domains].sort()) {
         const row = document.createElement("li");
-        const download = document.createElement("a");
-        download.className = "download";
-        download.href = `/results/${encodeURIComponent(domain)}?download=1`;
-        download.download = `${domain}.json`;
-        download.title = `Download ${domain}.json`;
-        download.setAttribute("aria-label", download.title);
-        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        svg.setAttribute("class", "icon");
-        svg.setAttribute("viewBox", "0 0 24 24");
-        svg.setAttribute("aria-hidden", "true");
-        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        path.setAttribute("d", "M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4");
-        svg.append(path);
-        download.append(svg);
         const link = document.createElement("a");
         link.className = "domain-link";
         link.href = `/results/${encodeURIComponent(domain)}`;
@@ -199,7 +203,7 @@ function renderDomains() {
             event.preventDefault();
             showDomain(domain);
         });
-        row.append(download, link);
+        row.append(downloadLink(domain, "/results"), link);
         list.append(row);
     }
 }
@@ -357,7 +361,7 @@ function renderWatches() {
                 validateWatch();
             }
         });
-        row.append(link, remove);
+        row.append(downloadLink(domain, "/watch/results"), link, remove);
         watchList.append(row);
     }
 }

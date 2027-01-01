@@ -4,6 +4,7 @@ import logging
 import os
 import uuid
 from datetime import datetime
+from html import escape
 from zoneinfo import ZoneInfo
 
 import boto3
@@ -135,12 +136,30 @@ def has_matches(payload):
             or any(sections for sections in matches["permutations"].values()))
 
 
-def notify(client, item, run_id):
+def notify(client, item, run_id, payload):
     domain = item["domain"]["S"]
     address = item["email"]["S"]
     request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ioc-watch:{run_id}:{item['watch_id']['S']}"))
     subject = f"Domain Watch: {domain}"
-    text = "Sign in to ioc.4n6ir.com to review the New or Expired matching domains."
+    matches = payload["matches"]
+    counts = [
+        ("Full SLD matches", str(matches["sld_exact"]["count"])),
+        ("Subdomain matches", str(matches["subdomains"]["count"])),
+        ("Contains SLD", str(matches["sld_contains"]["count"])),
+    ]
+    for strategy, permutations in sorted(matches["permutations"].items()):
+        if permutations:
+            count = len(permutations)
+            label = strategy.replace("_", " ").capitalize() + " variations"
+            counts.append((label, f"{count} permutation{'s' if count != 1 else ''}"))
+    text = "Sign in to ioc.4n6ir.com to review the New or Expired matching domains.\n\n"
+    text += "\n".join(f"{label} - {count}" for label, count in counts)
+    rows = "".join(
+        '<tr><td style="padding:6px 12px 6px 0;border-bottom:1px solid #e5e5e5;">'
+        f'{escape(label)}</td><td style="padding:6px 0;text-align:right;white-space:nowrap;'
+        f'border-bottom:1px solid #e5e5e5;">{escape(count)}</td></tr>'
+        for label, count in counts
+    )
     body = (
         '<!doctype html><html lang="en"><head>'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -150,8 +169,9 @@ def notify(client, item, run_id):
         'margin:0 auto;border-collapse:collapse;"><tr><td>'
         '<img src="https://cdn.4n6ir.com/uglygreen.png" alt="" width="180" '
         'style="display:block;max-width:100%;height:auto;margin-bottom:24px;">'
-        f'<p style="margin:0;">Sign in to <a href="{ORIGIN}/" style="color:#267cb9;">ioc.4n6ir.com</a> '
+        f'<p style="margin:0 0 20px;">Sign in to <a href="{ORIGIN}/" style="color:#267cb9;">ioc.4n6ir.com</a> '
         'to review the New or Expired matching domains.</p>'
+        f'<table role="presentation" style="width:100%;border-collapse:collapse;">{rows}</table>'
         '</td></tr></table></body></html>'
     )
     result = client.invoke(
@@ -212,4 +232,4 @@ def process(message, context):
             raise RuntimeError("The daily download changed before sending the alert")
         current = get_watch(client, data["sk"])
         if current and current["watch_id"]["S"] == data["watch_id"]:
-            notify(boto3.client("lambda"), current, run["run_id"])
+            notify(boto3.client("lambda"), current, run["run_id"], payload)

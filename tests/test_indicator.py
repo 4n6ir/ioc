@@ -350,6 +350,32 @@ def test_watch_listing_and_results_are_scoped_to_session(auth, monkeypatch):
     assert lookup.call_args.args[1] == f"{owner}#example.com"
 
 
+def test_watch_result_download_uses_latest_owned_result(auth, monkeypatch):
+    cookies = [f"__Host-id={auth.token()}", "__Host-access=valid"]
+    client = Mock()
+    lookup = Mock(return_value={"result_key": {"S": "watch/owned.json"}})
+    raw = b'{"domain": "example.com"}'
+    client.get_object.side_effect = lambda **kwargs: {"Body": io.BytesIO(raw)}
+    monkeypatch.setenv("BUCKET", "bucket")
+    monkeypatch.setattr(indicator_app.boto3, "client", lambda service: client)
+    monkeypatch.setattr(indicator_app.watch, "get_watch", lookup)
+
+    loaded = indicator_app.handler(event("/watch/results/example.com", cookies=cookies), None)
+    downloaded = indicator_app.handler(event("/watch/results/example.com", cookies=cookies, query="download=1"), None)
+    assert loaded["body"].encode() == raw
+    assert "content-disposition" not in loaded["headers"]
+    assert downloaded["body"] == loaded["body"]
+    assert downloaded["headers"]["content-disposition"] == 'attachment; filename="example.com.json"'
+    client.get_object.assert_called_with(Bucket="bucket", Key="watch/owned.json")
+    owner = indicator_app.watch.owner_key({"sub": "user-1"})
+    assert lookup.call_args.args[1] == f"{owner}#example.com"
+    lookup.return_value = None
+    missing = indicator_app.handler(event("/watch/results/example.com", cookies=cookies, query="download=1"), None)
+    assert missing["statusCode"] == 404
+    assert "content-disposition" not in missing["headers"]
+    assert indicator_app.handler(event("/watch/results/example.com", query="download=1"), None)["statusCode"] == 401
+
+
 @pytest.mark.parametrize("replacement", [False, True])
 def test_pending_search_blocks_duplicate_and_feed_cleanup_prevents_publish(auth, saved_s3, replacement):
     nested = []

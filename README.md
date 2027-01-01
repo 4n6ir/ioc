@@ -163,7 +163,9 @@ signed-in Cognito ID token when the watch is added; it cannot be entered in
 the form. Delete and recreate a watch to use a changed account email.
 The table uses paginated key queries, never scans. Watch results are private,
 stored separately under `watch/` in S3, and replaced by the latest run; a new
-watch has no result until it is processed.
+watch has no result until it is processed. Select a watch's download icon to
+save its latest raw JSON result; `GET /watch/results/<domain>?download=1`
+requires the same authenticated, per-user access as viewing the result.
 
 EventBridge Scheduler invokes the Watch monitor at **02:00 Europe/Berlin**,
 one hour after the scheduled download at 01:00. When clocks advance in spring,
@@ -182,8 +184,9 @@ and moves them to a dead-letter queue after three receives. Searches reuse
 Research's matching and permutation rules but read only the two daily feeds;
 the daily update and remove matches are labeled New and Expired. A run with
 no matches saves the empty result and sends no email. A matching run sends a
-short HTML email asking the user to sign in, through the Notify gateway in
-us-east-2; users select the watch on the site to see its complete
+short email through the Notify gateway in us-east-2, with the same category
+counts shown on the site. Variation counts are numbers of matching permutations,
+not domain totals. Users can sign in and select the watch to see its complete
 Research-style result.
 To stay within the Lambda response limit, a watch result whose JSON-encoded
 body exceeds 4 MiB fails rather than sending an alert that cannot be viewed.

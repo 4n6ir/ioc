@@ -149,13 +149,44 @@ def test_rejected_gateway_result_fails_explicitly(environment):
     client = Mock()
     client.invoke.return_value = {"Payload": io.BytesIO(b'{"blocked":["user@example.com"]}')}
     with pytest.raises(RuntimeError, match="did not accept"):
-        watch.notify(client, item(), "run-id")
+        watch.notify(client, item(), "run-id", result())
 
 
 def test_gateway_normalizes_recipient_domain(environment):
     client = Mock()
     client.invoke.return_value = {"Payload": io.BytesIO(b'{"accepted":["User@example.com"]}')}
-    watch.notify(client, item({"sub": "user-1", "email": "User@EXAMPLE.COM"}), "run-id")
+    watch.notify(client, item({"sub": "user-1", "email": "User@EXAMPLE.COM"}), "run-id", result())
+
+
+def test_notification_summarizes_matching_categories(environment):
+    client = Mock()
+    client.invoke.return_value = {"Payload": io.BytesIO(b'{"accepted":["user@example.com"]}')}
+    payload = result(False)
+    payload["matches"]["subdomains"] = {"count": 2, "matches": [], "matches_omitted": False}
+    payload["matches"]["permutations"] = {
+        "vowel_swap": [{"count": 9}],
+        "omission": [{"count": 2}, {"count": 3}],
+        "bitsquatting": [],
+    }
+    watch.notify(client, item(), "run-id", payload)
+    message = json.loads(client.invoke.call_args.kwargs["Payload"])
+    expected = [
+        ("Full SLD matches", "0"),
+        ("Subdomain matches", "2"),
+        ("Contains SLD", "0"),
+        ("Omission variations", "2 permutations"),
+        ("Vowel swap variations", "1 permutation"),
+    ]
+    for label, count in expected:
+        assert f"{label} - {count}" in message["text"]
+        assert f">{label}</td>" in message["html"]
+        assert f">{count}</td>" in message["html"]
+    assert "Bitsquatting variations" not in message["text"]
+    assert "Bitsquatting variations" not in message["html"]
+    assert message["text"].index("Sign in to") < message["text"].index("Full SLD matches")
+    assert message["html"].index("uglygreen.png") < message["html"].index("Sign in to")
+    assert message["html"].index("Sign in to") < message["html"].index("Full SLD matches")
+    assert message["text"].index("Omission variations") < message["text"].index("Vowel swap variations")
 
 
 def test_enqueue_rejects_unavailable_daily_manifest(environment, monkeypatch):
