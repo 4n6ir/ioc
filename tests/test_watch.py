@@ -1,8 +1,10 @@
 import io
 import json
+import re
 import shutil
 from datetime import datetime, timedelta
 from unittest.mock import Mock
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -126,7 +128,9 @@ def test_worker_publishes_latest_and_alerts_only_for_matches(environment, monkey
     if found:
         payload = json.loads(gateway.invoke.call_args.kwargs["Payload"])
         assert payload["to"] == ["user@example.com"]
-        assert "https://ioc.4n6ir.com/" in payload["html"]
+        urls = re.findall(r"https?://[^\s\"'<>]+", payload["html"])
+        parsed_urls = [urlparse(url) for url in urls]
+        assert any(parsed.scheme == "https" and parsed.hostname == "ioc.4n6ir.com" for parsed in parsed_urls)
         assert "review the New or Expired matching domains" in payload["html"]
 
 
